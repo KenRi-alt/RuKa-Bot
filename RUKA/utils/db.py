@@ -26,14 +26,11 @@ async def get_pool():
                 CREATE TABLE IF NOT EXISTS bot_bans (user_id BIGINT PRIMARY KEY, reason TEXT DEFAULT 'Banned from bot');
 
                 CREATE TABLE IF NOT EXISTS chat_settings (
-                    chat_id BIGINT PRIMARY KEY,
-                    captcha BOOLEAN DEFAULT FALSE, welcome BOOLEAN DEFAULT TRUE,
-                    antilink BOOLEAN DEFAULT FALSE, nightmode BOOLEAN DEFAULT FALSE,
-                    antiraid BOOLEAN DEFAULT FALSE, cleanservice BOOLEAN DEFAULT FALSE,
-                    cleancommand BOOLEAN DEFAULT FALSE, warn_limit INTEGER DEFAULT 3,
-                    flood_limit INTEGER DEFAULT 0, warn_mode TEXT DEFAULT 'ban',
-                    flood_mode TEXT DEFAULT 'mute', bl_mode TEXT DEFAULT 'del',
-                    reports_on BOOLEAN DEFAULT TRUE, captcha_mode TEXT DEFAULT 'button',
+                    chat_id BIGINT PRIMARY KEY, captcha BOOLEAN DEFAULT FALSE, welcome BOOLEAN DEFAULT TRUE,
+                    antilink BOOLEAN DEFAULT FALSE, nightmode BOOLEAN DEFAULT FALSE, antiraid BOOLEAN DEFAULT FALSE,
+                    cleanservice BOOLEAN DEFAULT FALSE, cleancommand BOOLEAN DEFAULT FALSE, warn_limit INTEGER DEFAULT 3,
+                    flood_limit INTEGER DEFAULT 0, warn_mode TEXT DEFAULT 'ban', flood_mode TEXT DEFAULT 'mute',
+                    bl_mode TEXT DEFAULT 'del', reports_on BOOLEAN DEFAULT TRUE, captcha_mode TEXT DEFAULT 'button',
                     auto_approve BOOLEAN DEFAULT FALSE
                 );
                 ALTER TABLE chat_settings ADD COLUMN IF NOT EXISTS antiraid BOOLEAN DEFAULT FALSE;
@@ -66,436 +63,332 @@ async def get_pool():
                 CREATE TABLE IF NOT EXISTS family_data (user_id BIGINT, relative_id BIGINT, relation_type TEXT, PRIMARY KEY (user_id, relative_id));
                 CREATE TABLE IF NOT EXISTS user_profile (user_id BIGINT PRIMARY KEY, gender TEXT DEFAULT 'Not Set', bio TEXT DEFAULT 'No bio set.');
 
-                CREATE TABLE IF NOT EXISTS gacha_collection (
-                    card_id SERIAL PRIMARY KEY, user_id BIGINT, card_name TEXT, char_type TEXT DEFAULT 'Waifu',
-                    anime TEXT DEFAULT 'Anime', rarity TEXT, power INTEGER, image_url TEXT
-                );
-                ALTER TABLE gacha_collection ADD COLUMN IF NOT EXISTS char_type TEXT DEFAULT 'Waifu';
-                ALTER TABLE gacha_collection ADD COLUMN IF NOT EXISTS anime TEXT DEFAULT 'Anime';
-
                 CREATE TABLE IF NOT EXISTS user_stats (
-                    user_id BIGINT PRIMARY KEY, coins INTEGER DEFAULT 100, xp INTEGER DEFAULT 0, last_daily DOUBLE PRECISION DEFAULT 0
+                    user_id BIGINT PRIMARY KEY, gems INTEGER DEFAULT 100, xp INTEGER DEFAULT 0,
+                    last_daily DOUBLE PRECISION DEFAULT 0, last_date DOUBLE PRECISION DEFAULT 0,
+                    rep INTEGER DEFAULT 0, last_rep DOUBLE PRECISION DEFAULT 0,
+                    wins INTEGER DEFAULT 0, losses INTEGER DEFAULT 0,
+                    heir_id BIGINT DEFAULT NULL, ko_until DOUBLE PRECISION DEFAULT 0
                 );
+                DO $$ BEGIN
+                    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='user_stats' AND column_name='coins') THEN
+                        ALTER TABLE user_stats RENAME COLUMN coins TO gems;
+                    END IF;
+                END $$;
+                ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS gems INTEGER DEFAULT 100;
                 ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS last_daily DOUBLE PRECISION DEFAULT 0;
+                ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS last_date DOUBLE PRECISION DEFAULT 0;
+                ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS rep INTEGER DEFAULT 0;
+                ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS last_rep DOUBLE PRECISION DEFAULT 0;
+                ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS wins INTEGER DEFAULT 0;
+                ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS losses INTEGER DEFAULT 0;
+                ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS heir_id BIGINT DEFAULT NULL;
+                ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS ko_until DOUBLE PRECISION DEFAULT 0;
+
                 CREATE TABLE IF NOT EXISTS user_inventory (user_id BIGINT, item_key TEXT, qty INTEGER DEFAULT 1, PRIMARY KEY (user_id, item_key));
             """)
     return _POOL
 
 
-# --- Global Config, Staff, GBans, BotBans ---
 async def set_bot_config(key: str, value: str | None):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if value is None: await conn.execute("DELETE FROM bot_config WHERE key=$1", key)
-        else: await conn.execute("INSERT INTO bot_config VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2", key, value)
-
+    async with pool.acquire() as c:
+        if value is None: await c.execute("DELETE FROM bot_config WHERE key=$1", key)
+        else: await c.execute("INSERT INTO bot_config VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2", key, value)
 
 async def get_bot_config(key: str, default: str = None) -> str | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        val = await conn.fetchval("SELECT value FROM bot_config WHERE key=$1", key)
-        return val if val is not None else default
-
+    async with pool.acquire() as c:
+        v = await c.fetchval("SELECT value FROM bot_config WHERE key=$1", key)
+        return v if v is not None else default
 
 async def set_staff(uid: int, role: str | None):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if role is None: await conn.execute("DELETE FROM bot_staff WHERE user_id=$1", uid)
-        else: await conn.execute("INSERT INTO bot_staff VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET role=$2", uid, role)
-
+    async with pool.acquire() as c:
+        if role is None: await c.execute("DELETE FROM bot_staff WHERE user_id=$1", uid)
+        else: await c.execute("INSERT INTO bot_staff VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET role=$2", uid, role)
 
 async def get_all_staff() -> dict[int, str]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return {r["user_id"]: r["role"] for r in await conn.fetch("SELECT user_id, role FROM bot_staff")}
-
+    async with pool.acquire() as c:
+        return {r["user_id"]: r["role"] for r in await c.fetch("SELECT user_id, role FROM bot_staff")}
 
 async def set_gban(uid: int, reason: str | None):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if reason is None: await conn.execute("DELETE FROM global_bans WHERE user_id=$1", uid)
-        else: await conn.execute("INSERT INTO global_bans VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET reason=$2", uid, reason)
-
+    async with pool.acquire() as c:
+        if reason is None: await c.execute("DELETE FROM global_bans WHERE user_id=$1", uid)
+        else: await c.execute("INSERT INTO global_bans VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET reason=$2", uid, reason)
 
 async def is_gbanned(uid: int) -> str | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT reason FROM global_bans WHERE user_id=$1", uid)
-
+    async with pool.acquire() as c: return await c.fetchval("SELECT reason FROM global_bans WHERE user_id=$1", uid)
 
 async def get_all_gbans() -> list[dict]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return [dict(r) for r in await conn.fetch("SELECT user_id, reason FROM global_bans")]
-
+    async with pool.acquire() as c: return [dict(r) for r in await c.fetch("SELECT user_id, reason FROM global_bans")]
 
 async def set_botban(uid: int, reason: str | None):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if reason is None: await conn.execute("DELETE FROM bot_bans WHERE user_id=$1", uid)
-        else: await conn.execute("INSERT INTO bot_bans VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET reason=$2", uid, reason)
-
+    async with pool.acquire() as c:
+        if reason is None: await c.execute("DELETE FROM bot_bans WHERE user_id=$1", uid)
+        else: await c.execute("INSERT INTO bot_bans VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET reason=$2", uid, reason)
 
 async def is_botbanned(uid: int) -> str | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT reason FROM bot_bans WHERE user_id=$1", uid)
+    async with pool.acquire() as c: return await c.fetchval("SELECT reason FROM bot_bans WHERE user_id=$1", uid)
 
-
-# --- Settings, Modes, Connections, AFK ---
 async def get_chat_settings(chat_id: int) -> dict:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM chat_settings WHERE chat_id=$1", chat_id)
+    async with pool.acquire() as c:
+        row = await c.fetchrow("SELECT * FROM chat_settings WHERE chat_id=$1", chat_id)
         if not row:
-            await conn.execute("INSERT INTO chat_settings (chat_id) VALUES ($1) ON CONFLICT DO NOTHING", chat_id)
-            row = await conn.fetchrow("SELECT * FROM chat_settings WHERE chat_id=$1", chat_id)
+            await c.execute("INSERT INTO chat_settings (chat_id) VALUES ($1) ON CONFLICT DO NOTHING", chat_id)
+            row = await c.fetchrow("SELECT * FROM chat_settings WHERE chat_id=$1", chat_id)
         return dict(row)
 
-
 async def toggle_setting(chat_id: int, key: str) -> bool:
-    pool = await get_pool()
-    cur = await get_chat_settings(chat_id)
-    val = not cur[key]
-    async with pool.acquire() as conn:
-        await conn.execute(f"UPDATE chat_settings SET {key}=$1 WHERE chat_id=$2", val, chat_id)
+    pool = await get_pool(); val = not (await get_chat_settings(chat_id))[key]
+    async with pool.acquire() as c: await c.execute(f"UPDATE chat_settings SET {key}=$1 WHERE chat_id=$2", val, chat_id)
     return val
 
-
 async def set_chat_field(chat_id: int, key: str, val):
-    await get_chat_settings(chat_id)
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(f"UPDATE chat_settings SET {key}=$1 WHERE chat_id=$2", val, chat_id)
+    await get_chat_settings(chat_id); pool = await get_pool()
+    async with pool.acquire() as c: await c.execute(f"UPDATE chat_settings SET {key}=$1 WHERE chat_id=$2", val, chat_id)
 
-
-async def set_chat_num(chat_id: int, key: str, val: int):
-    await set_chat_field(chat_id, key, val)
-
+async def set_chat_num(chat_id: int, key: str, val: int): await set_chat_field(chat_id, key, val)
 
 async def set_connection(uid: int, cid: int | None):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if cid is None:
-            await conn.execute("UPDATE user_connections SET last_chat_id=chat_id, chat_id=NULL WHERE user_id=$1", uid)
-        else:
-            await conn.execute("INSERT INTO user_connections (user_id, chat_id) VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET chat_id=$2", uid, cid)
-
+    async with pool.acquire() as c:
+        if cid is None: await c.execute("UPDATE user_connections SET last_chat_id=chat_id, chat_id=NULL WHERE user_id=$1", uid)
+        else: await c.execute("INSERT INTO user_connections (user_id, chat_id) VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET chat_id=$2", uid, cid)
 
 async def get_connection(uid: int) -> dict:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT chat_id, last_chat_id FROM user_connections WHERE user_id=$1", uid)
+    async with pool.acquire() as c:
+        row = await c.fetchrow("SELECT chat_id, last_chat_id FROM user_connections WHERE user_id=$1", uid)
         return dict(row) if row else {"chat_id": None, "last_chat_id": None}
-
 
 async def set_afk(uid: int, since: float | None, reason: str = ""):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if since is None: await conn.execute("DELETE FROM afk_users WHERE user_id=$1", uid)
-        else: await conn.execute("INSERT INTO afk_users VALUES ($1,$2,$3) ON CONFLICT (user_id) DO UPDATE SET since=$2, reason=$3", uid, since, reason)
-
+    async with pool.acquire() as c:
+        if since is None: await c.execute("DELETE FROM afk_users WHERE user_id=$1", uid)
+        else: await c.execute("INSERT INTO afk_users VALUES ($1,$2,$3) ON CONFLICT (user_id) DO UPDATE SET since=$2, reason=$3", uid, since, reason)
 
 async def get_afk(uid: int) -> str | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT reason FROM afk_users WHERE user_id=$1", uid)
+    async with pool.acquire() as c: return await c.fetchval("SELECT reason FROM afk_users WHERE user_id=$1", uid)
 
-
-# --- Filters, Locks, Blacklists, Warns, Rules, Notes ---
 async def add_filter(chat_id: int, kw: str, reply: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO chat_filters VALUES ($1,$2,$3) ON CONFLICT (chat_id,keyword) DO UPDATE SET reply=$3", chat_id, kw.lower(), reply)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO chat_filters VALUES ($1,$2,$3) ON CONFLICT (chat_id,keyword) DO UPDATE SET reply=$3", chat_id, kw.lower(), reply)
 
 async def remove_filter(chat_id: int, kw: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM chat_filters WHERE chat_id=$1 AND keyword=$2", chat_id, kw.lower())
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM chat_filters WHERE chat_id=$1 AND keyword=$2", chat_id, kw.lower())
 
 async def get_filters(chat_id: int) -> dict[str, str]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return {r["keyword"]: r["reply"] for r in await conn.fetch("SELECT keyword, reply FROM chat_filters WHERE chat_id=$1", chat_id)}
-
+    async with pool.acquire() as c: return {r["keyword"]: r["reply"] for r in await c.fetch("SELECT keyword, reply FROM chat_filters WHERE chat_id=$1", chat_id)}
 
 async def set_lock(chat_id: int, lt: str, active: bool):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if active: await conn.execute("INSERT INTO chat_locks VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, lt.lower())
-        else: await conn.execute("DELETE FROM chat_locks WHERE chat_id=$1 AND lock_type=$2", chat_id, lt.lower())
-
+    async with pool.acquire() as c:
+        if active: await c.execute("INSERT INTO chat_locks VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, lt.lower())
+        else: await c.execute("DELETE FROM chat_locks WHERE chat_id=$1 AND lock_type=$2", chat_id, lt.lower())
 
 async def get_locks(chat_id: int) -> set[str]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return {r["lock_type"] for r in await conn.fetch("SELECT lock_type FROM chat_locks WHERE chat_id=$1", chat_id)}
-
+    async with pool.acquire() as c: return {r["lock_type"] for r in await c.fetch("SELECT lock_type FROM chat_locks WHERE chat_id=$1", chat_id)}
 
 async def set_blacklist(chat_id: int, word: str, active: bool):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if active: await conn.execute("INSERT INTO chat_blacklists VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, word.lower())
-        else: await conn.execute("DELETE FROM chat_blacklists WHERE chat_id=$1 AND word=$2", chat_id, word.lower())
-
+    async with pool.acquire() as c:
+        if active: await c.execute("INSERT INTO chat_blacklists VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, word.lower())
+        else: await c.execute("DELETE FROM chat_blacklists WHERE chat_id=$1 AND word=$2", chat_id, word.lower())
 
 async def get_blacklists(chat_id: int) -> set[str]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return {r["word"] for r in await conn.fetch("SELECT word FROM chat_blacklists WHERE chat_id=$1", chat_id)}
-
+    async with pool.acquire() as c: return {r["word"] for r in await c.fetch("SELECT word FROM chat_blacklists WHERE chat_id=$1", chat_id)}
 
 async def update_warn(chat_id: int, user_id: int, delta: int = 1, reset: bool = False) -> int:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if reset: await conn.execute("DELETE FROM chat_warns WHERE chat_id=$1 AND user_id=$2", chat_id, user_id); return 0
-        cur = await conn.fetchval("SELECT count FROM chat_warns WHERE chat_id=$1 AND user_id=$2", chat_id, user_id) or 0
-        new_val = max(0, cur + delta)
-        await conn.execute("INSERT INTO chat_warns VALUES ($1,$2,$3) ON CONFLICT (chat_id,user_id) DO UPDATE SET count=$3", chat_id, user_id, new_val)
-        return new_val
-
+    async with pool.acquire() as c:
+        if reset: await c.execute("DELETE FROM chat_warns WHERE chat_id=$1 AND user_id=$2", chat_id, user_id); return 0
+        nv = max(0, (await c.fetchval("SELECT count FROM chat_warns WHERE chat_id=$1 AND user_id=$2", chat_id, user_id) or 0) + delta)
+        await c.execute("INSERT INTO chat_warns VALUES ($1,$2,$3) ON CONFLICT (chat_id,user_id) DO UPDATE SET count=$3", chat_id, user_id, nv)
+        return nv
 
 async def get_warns(chat_id: int, user_id: int) -> int:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT count FROM chat_warns WHERE chat_id=$1 AND user_id=$2", chat_id, user_id) or 0
-
+    async with pool.acquire() as c: return await c.fetchval("SELECT count FROM chat_warns WHERE chat_id=$1 AND user_id=$2", chat_id, user_id) or 0
 
 async def set_rules(chat_id: int, rules: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO chat_rules VALUES ($1,$2) ON CONFLICT (chat_id) DO UPDATE SET rules=$2", chat_id, rules)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO chat_rules VALUES ($1,$2) ON CONFLICT (chat_id) DO UPDATE SET rules=$2", chat_id, rules)
 
 async def get_rules(chat_id: int) -> str | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT rules FROM chat_rules WHERE chat_id=$1", chat_id)
-
+    async with pool.acquire() as c: return await c.fetchval("SELECT rules FROM chat_rules WHERE chat_id=$1", chat_id)
 
 async def save_note(chat_id: int, name: str, content: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO chat_notes VALUES ($1,$2,$3) ON CONFLICT (chat_id,note_name) DO UPDATE SET content=$3", chat_id, name.lower(), content)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO chat_notes VALUES ($1,$2,$3) ON CONFLICT (chat_id,note_name) DO UPDATE SET content=$3", chat_id, name.lower(), content)
 
 async def get_note(chat_id: int, name: str) -> str | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT content FROM chat_notes WHERE chat_id=$1 AND note_name=$2", chat_id, name.lower())
-
+    async with pool.acquire() as c: return await c.fetchval("SELECT content FROM chat_notes WHERE chat_id=$1 AND note_name=$2", chat_id, name.lower())
 
 async def get_notes(chat_id: int) -> list[str]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return [r["note_name"] for r in await conn.fetch("SELECT note_name FROM chat_notes WHERE chat_id=$1", chat_id)]
-
+    async with pool.acquire() as c: return [r["note_name"] for r in await c.fetch("SELECT note_name FROM chat_notes WHERE chat_id=$1", chat_id)]
 
 async def delete_note(chat_id: int, name: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM chat_notes WHERE chat_id=$1 AND note_name=$2", chat_id, name.lower())
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM chat_notes WHERE chat_id=$1 AND note_name=$2", chat_id, name.lower())
 
 async def approve_user(chat_id: int, user_id: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO approved_users VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, user_id)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO approved_users VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, user_id)
 
 async def unapprove_user(chat_id: int, user_id: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM approved_users WHERE chat_id=$1 AND user_id=$2", chat_id, user_id)
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM approved_users WHERE chat_id=$1 AND user_id=$2", chat_id, user_id)
 
 async def is_approved(chat_id: int, user_id: int) -> bool:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return bool(await conn.fetchval("SELECT 1 FROM approved_users WHERE chat_id=$1 AND user_id=$2", chat_id, user_id))
-
+    async with pool.acquire() as c: return bool(await c.fetchval("SELECT 1 FROM approved_users WHERE chat_id=$1 AND user_id=$2", chat_id, user_id))
 
 async def get_approved(chat_id: int) -> list[int]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return [r["user_id"] for r in await conn.fetch("SELECT user_id FROM approved_users WHERE chat_id=$1", chat_id)]
-
+    async with pool.acquire() as c: return [r["user_id"] for r in await c.fetch("SELECT user_id FROM approved_users WHERE chat_id=$1", chat_id)]
 
 async def disable_cmd(chat_id: int, cmd: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO disabled_cmds VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, cmd.lower())
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO disabled_cmds VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, cmd.lower())
 
 async def enable_cmd(chat_id: int, cmd: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM disabled_cmds WHERE chat_id=$1 AND cmd=$2", chat_id, cmd.lower())
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM disabled_cmds WHERE chat_id=$1 AND cmd=$2", chat_id, cmd.lower())
 
 async def get_disabled_cmds(chat_id: int) -> list[str]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return [r["cmd"] for r in await conn.fetch("SELECT cmd FROM disabled_cmds WHERE chat_id=$1", chat_id)]
-
+    async with pool.acquire() as c: return [r["cmd"] for r in await c.fetch("SELECT cmd FROM disabled_cmds WHERE chat_id=$1", chat_id)]
 
 async def set_log_channel(chat_id: int, log_id: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO log_channels VALUES ($1,$2) ON CONFLICT (chat_id) DO UPDATE SET log_id=$2", chat_id, log_id)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO log_channels VALUES ($1,$2) ON CONFLICT (chat_id) DO UPDATE SET log_id=$2", chat_id, log_id)
 
 async def unset_log_channel(chat_id: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM log_channels WHERE chat_id=$1", chat_id)
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM log_channels WHERE chat_id=$1", chat_id)
 
 async def get_log_channel(chat_id: int) -> int | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT log_id FROM log_channels WHERE chat_id=$1", chat_id)
-
+    async with pool.acquire() as c: return await c.fetchval("SELECT log_id FROM log_channels WHERE chat_id=$1", chat_id)
 
 async def create_fed(fed_id: str, fed_name: str, owner_id: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO federations VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", fed_id, fed_name, owner_id)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO federations VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", fed_id, fed_name, owner_id)
 
 async def join_fed(chat_id: int, fed_id: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO fed_chats VALUES ($1,$2) ON CONFLICT (chat_id) DO UPDATE SET fed_id=$2", chat_id, fed_id)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO fed_chats VALUES ($1,$2) ON CONFLICT (chat_id) DO UPDATE SET fed_id=$2", chat_id, fed_id)
 
 async def get_chat_fed(chat_id: int) -> str | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT fed_id FROM fed_chats WHERE chat_id=$1", chat_id)
-
+    async with pool.acquire() as c: return await c.fetchval("SELECT fed_id FROM fed_chats WHERE chat_id=$1", chat_id)
 
 async def fban_user(fed_id: str, user_id: int, reason: str = "Fed Banned"):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO fed_bans VALUES ($1,$2,$3) ON CONFLICT (fed_id,user_id) DO UPDATE SET reason=$3", fed_id, user_id, reason)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO fed_bans VALUES ($1,$2,$3) ON CONFLICT (fed_id,user_id) DO UPDATE SET reason=$3", fed_id, user_id, reason)
 
 async def funban_user(fed_id: str, user_id: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM fed_bans WHERE fed_id=$1 AND user_id=$2", fed_id, user_id)
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM fed_bans WHERE fed_id=$1 AND user_id=$2", fed_id, user_id)
 
 async def is_fbanned(fed_id: str, user_id: int) -> str | None:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT reason FROM fed_bans WHERE fed_id=$1 AND user_id=$2", fed_id, user_id)
-
+    async with pool.acquire() as c: return await c.fetchval("SELECT reason FROM fed_bans WHERE fed_id=$1 AND user_id=$2", fed_id, user_id)
 
 async def set_marriage(u1: int, u2: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO marriage_data (user_id, partner_id) VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET partner_id=$2", u1, u2)
-        await conn.execute("INSERT INTO marriage_data (user_id, partner_id) VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET partner_id=$2", u2, u1)
+    async with pool.acquire() as c:
+        await c.execute("INSERT INTO marriage_data (user_id, partner_id) VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET partner_id=$2, marriage_date=CURRENT_TIMESTAMP", u1, u2)
+        await c.execute("INSERT INTO marriage_data (user_id, partner_id) VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET partner_id=$2, marriage_date=CURRENT_TIMESTAMP", u2, u1)
 
+async def get_marriage_info(uid: int) -> dict | None:
+    pool = await get_pool()
+    async with pool.acquire() as c:
+        r = await c.fetchrow("SELECT partner_id, marriage_date FROM marriage_data WHERE user_id=$1", uid)
+        return dict(r) if r else None
 
 async def get_partner(uid: int) -> int | None:
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval("SELECT partner_id FROM marriage_data WHERE user_id=$1", uid)
-
+    info = await get_marriage_info(uid)
+    return info["partner_id"] if info else None
 
 async def remove_marriage(uid: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM marriage_data WHERE user_id=$1 OR partner_id=$1", uid)
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM marriage_data WHERE user_id=$1 OR partner_id=$1", uid)
 
 async def add_relation(uid: int, rel_id: int, rel_type: str):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO family_data VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", uid, rel_id, rel_type)
-
+    async with pool.acquire() as c: await c.execute("INSERT INTO family_data VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", uid, rel_id, rel_type)
 
 async def remove_relation(uid: int, rel_id: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM family_data WHERE (user_id=$1 AND relative_id=$2) OR (user_id=$2 AND relative_id=$1)", uid, rel_id)
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM family_data WHERE (user_id=$1 AND relative_id=$2) OR (user_id=$2 AND relative_id=$1)", uid, rel_id)
 
 async def runaway_family(uid: int):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM family_data WHERE relative_id=$1 OR user_id=$1", uid)
-
+    async with pool.acquire() as c: await c.execute("DELETE FROM family_data WHERE relative_id=$1 OR user_id=$1", uid)
 
 async def get_family(uid: int) -> list[dict]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return [dict(r) for r in await conn.fetch("SELECT relative_id, relation_type FROM family_data WHERE user_id=$1", uid)]
-
+    async with pool.acquire() as c: return [dict(r) for r in await c.fetch("SELECT relative_id, relation_type FROM family_data WHERE user_id=$1", uid)]
 
 async def set_profile(uid: int, gender: str = None, bio: str = None):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO user_profile (user_id) VALUES ($1) ON CONFLICT DO NOTHING", uid)
-        if gender: await conn.execute("UPDATE user_profile SET gender=$1 WHERE user_id=$2", gender, uid)
-        if bio: await conn.execute("UPDATE user_profile SET bio=$1 WHERE user_id=$2", bio, uid)
-
+    async with pool.acquire() as c:
+        await c.execute("INSERT INTO user_profile (user_id) VALUES ($1) ON CONFLICT DO NOTHING", uid)
+        if gender: await c.execute("UPDATE user_profile SET gender=$1 WHERE user_id=$2", gender, uid)
+        if bio: await c.execute("UPDATE user_profile SET bio=$1 WHERE user_id=$2", bio, uid)
 
 async def get_profile(uid: int) -> dict:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT gender, bio FROM user_profile WHERE user_id=$1", uid)
+    async with pool.acquire() as c:
+        row = await c.fetchrow("SELECT gender, bio FROM user_profile WHERE user_id=$1", uid)
         return dict(row) if row else {"gender": "Not Set", "bio": "No bio set."}
-
-
-async def add_gacha_card(uid: int, name: str, char_type: str, anime: str, rarity: str, power: int, url: str) -> int:
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        next_id = (await conn.fetchval("SELECT COALESCE(MAX(card_id), 0) FROM gacha_collection")) + 1
-        await conn.execute(
-            "INSERT INTO gacha_collection (card_id, user_id, card_name, char_type, anime, rarity, power, image_url) "
-            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", next_id, uid, name, char_type, anime, rarity, power, url
-        )
-        return next_id
-
-
-async def get_user_cards(uid: int) -> list[dict]:
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        return [dict(r) for r in await conn.fetch("SELECT * FROM gacha_collection WHERE user_id=$1 ORDER BY card_id DESC", uid)]
-
 
 async def get_user_stats(uid: int) -> dict:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT coins, xp, last_daily FROM user_stats WHERE user_id=$1", uid)
+    async with pool.acquire() as c:
+        row = await c.fetchrow("SELECT * FROM user_stats WHERE user_id=$1", uid)
         if not row:
-            await conn.execute("INSERT INTO user_stats (user_id) VALUES ($1) ON CONFLICT DO NOTHING", uid)
-            return {"coins": 100, "xp": 0, "last_daily": 0.0}
+            await c.execute("INSERT INTO user_stats (user_id) VALUES ($1) ON CONFLICT DO NOTHING", uid)
+            row = await c.fetchrow("SELECT * FROM user_stats WHERE user_id=$1", uid)
         return dict(row)
 
-
-async def update_user_stats(uid: int, coins: int = None, xp: int = None, daily_ts: float = None):
+async def update_user_stats(uid: int, gems: int = None, xp: int = None, daily_ts: float = None, date_ts: float = None, rep: int = None, rep_ts: float = None, wins: int = None, losses: int = None, heir_id: int = None, ko_until: float = None):
     await get_user_stats(uid)
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        if coins is not None: await conn.execute("UPDATE user_stats SET coins = GREATEST(0, coins + $1) WHERE user_id=$2", coins, uid)
-        if xp is not None: await conn.execute("UPDATE user_stats SET xp = GREATEST(0, xp + $1) WHERE user_id=$2", xp, uid)
-        if daily_ts is not None: await conn.execute("UPDATE user_stats SET last_daily=$1 WHERE user_id=$2", daily_ts, uid)
-
+    async with pool.acquire() as c:
+        if gems is not None: await c.execute("UPDATE user_stats SET gems = GREATEST(0, gems + $1) WHERE user_id=$2", gems, uid)
+        if xp is not None: await c.execute("UPDATE user_stats SET xp = GREATEST(0, xp + $1) WHERE user_id=$2", xp, uid)
+        if daily_ts is not None: await c.execute("UPDATE user_stats SET last_daily=$1 WHERE user_id=$2", daily_ts, uid)
+        if date_ts is not None: await c.execute("UPDATE user_stats SET last_date=$1 WHERE user_id=$2", date_ts, uid)
+        if rep is not None: await c.execute("UPDATE user_stats SET rep = rep + $1 WHERE user_id=$2", rep, uid)
+        if rep_ts is not None: await c.execute("UPDATE user_stats SET last_rep=$1 WHERE user_id=$2", rep_ts, uid)
+        if wins is not None: await c.execute("UPDATE user_stats SET wins = wins + $1 WHERE user_id=$2", wins, uid)
+        if losses is not None: await c.execute("UPDATE user_stats SET losses = losses + $1 WHERE user_id=$2", losses, uid)
+        if heir_id is not None: await c.execute("UPDATE user_stats SET heir_id=$1 WHERE user_id=$2", heir_id, uid)
+        if ko_until is not None: await c.execute("UPDATE user_stats SET ko_until=$1 WHERE user_id=$2", ko_until, uid)
 
 async def add_inventory_item(uid: int, item_key: str, qty: int = 1):
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO user_inventory VALUES ($1,$2,$3) ON CONFLICT (user_id,item_key) DO UPDATE SET qty = user_inventory.qty + $3", uid, item_key, qty)
-
+    async with pool.acquire() as c:
+        await c.execute("INSERT INTO user_inventory VALUES ($1,$2,$3) ON CONFLICT (user_id,item_key) DO UPDATE SET qty = GREATEST(0, user_inventory.qty + $3)", uid, item_key, qty)
 
 async def get_inventory(uid: int) -> dict[str, int]:
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        return {r["item_key"]: r["qty"] for r in await conn.fetch("SELECT item_key, qty FROM user_inventory WHERE user_id=$1 AND qty > 0", uid)}
+    async with pool.acquire() as c: return {r["item_key"]: r["qty"] for r in await c.fetch("SELECT item_key, qty FROM user_inventory WHERE user_id=$1 AND qty > 0", uid)}
