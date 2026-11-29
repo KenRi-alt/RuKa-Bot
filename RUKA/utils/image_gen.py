@@ -28,10 +28,14 @@ def _circle_pfp(pfp_bytes: BytesIO | None, size: int = 180, ring=(255, 105, 180,
     rs = size + 12
     c = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
     ImageDraw.Draw(c).ellipse((0, 0, rs - 1, rs - 1), fill=ring)
+    pfp = None
     if pfp_bytes:
-        pfp_bytes.seek(0)
-        pfp = Image.open(pfp_bytes).convert("RGBA").resize((size, size), Image.Resampling.BILINEAR)
-    else:
+        try:
+            pfp_bytes.seek(0)
+            pfp = Image.open(pfp_bytes).convert("RGBA").resize((size, size), Image.Resampling.BILINEAR)
+        except Exception:
+            pfp = None
+    if pfp is None:
         pfp = Image.new("RGBA", (size, size), (65, 105, 225, 255))
     mask = Image.new("L", (size, size), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
@@ -49,67 +53,74 @@ def _export(img: Image.Image, name: str) -> BytesIO:
     return out
 
 
-def generate_4k_profile(user_name: str, user_id: int, rank: str = "Newbie", xp: int = 0, coins: int = 100, cards: int = 0, pfp_bytes: BytesIO = None) -> BytesIO:
+# 1. Unified Trainer & Social Card (Used by /info & /rank!)
+def generate_4k_profile(
+    user_name: str, user_id: int, rank: str = "Newbie", xp: int = 0,
+    gems: int = 100, rep: int = 0, wins: int = 0, losses: int = 0,
+    gender: str = "Not Set", spouse: str = "Single", pfp_bytes: BytesIO = None
+) -> BytesIO:
     bg = _base_canvas(accent=(100, 200, 255, 220))
     d = ImageDraw.Draw(bg)
     d.text((75, 84), "RUKA TRAINER CARD", font=_font(36), fill=(255, 255, 255, 255), anchor="lm")
-    d.text((1200, 84), f"RANK: {_clean(rank).upper()}", font=_font(32), fill=(255, 215, 100, 255), anchor="rm")
+    d.text((1200, 84), f"RANK: {_clean(rank).upper()}", font=_font(30), fill=(255, 215, 100, 255), anchor="rm")
 
-    d.rounded_rectangle((780, 145, 1220, 195), radius=12, fill=(35, 42, 70, 255), outline=(100, 200, 255, 160), width=2)
-    d.text((1000, 170), f"IDNo.  {user_id}", font=_font(26), fill=(210, 230, 255, 255), anchor="mm")
+    d.rounded_rectangle((780, 142, 1220, 192), radius=12, fill=(35, 42, 70, 255), outline=(100, 200, 255, 160), width=2)
+    d.text((1000, 167), f"IDNo.  {user_id}", font=_font(24), fill=(210, 230, 255, 255), anchor="mm")
 
-    d.text((75, 175), _clean(user_name)[:20], font=_font(44), fill=(255, 182, 193, 255), anchor="lm")
-    d.line((75, 218, 740, 218), fill=(80, 95, 140, 180), width=2)
+    d.text((75, 170), f"{_clean(user_name)[:18]}  [{_clean(gender)}]", font=_font(40), fill=(255, 182, 193, 255), anchor="lm")
+    d.line((75, 210, 740, 210), fill=(80, 95, 140, 180), width=2)
 
     stats = [
         ("Exp. Points", f"{xp} XP"),
-        ("Ruka Coins", f"{coins} Coins"),
-        ("Waifu Cards", f"{cards} Collected"),
-        ("Status", "Active Member"),
+        ("Ruka Gems", f"{gems} Gems"),
+        ("Reputation", f"{rep} Rep"),
+        ("Duel Record", f"{wins}W - {losses}L"),
+        ("Partner", _clean(spouse)[:18]),
     ]
-    y = 260
+    y = 248
     for label, val in stats:
-        d.text((75, y), label, font=_font(28), fill=(180, 195, 230, 255), anchor="lm")
-        d.text((720, y), val, font=_font(28), fill=(255, 255, 255, 255), anchor="rm")
-        y += 56
+        d.text((75, y), label, font=_font(26), fill=(180, 195, 230, 255), anchor="lm")
+        d.text((720, y), val, font=_font(26), fill=(255, 255, 255, 255), anchor="rm")
+        y += 50
 
     pct = max(5, min(100, xp % 100 if xp > 0 else 5))
-    d.rounded_rectangle((75, 500, 740, 534), radius=16, fill=(40, 46, 75, 255))
-    d.rounded_rectangle((75, 500, 75 + int(665 * (pct / 100)), 534), radius=16, fill=(255, 105, 180, 255))
-    d.text((75, 558), f"Next Level Progress: {pct}%", font=_font(22), fill=(200, 215, 240, 230), anchor="lm")
+    d.rounded_rectangle((75, 510, 740, 544), radius=16, fill=(40, 46, 75, 255))
+    d.rounded_rectangle((75, 510, 75 + int(665 * (pct / 100)), 544), radius=16, fill=(255, 105, 180, 255))
+    d.text((75, 568), f"Next Level Progress: {pct}%", font=_font(22), fill=(200, 215, 240, 230), anchor="lm")
 
-    d.rounded_rectangle((830, 220, 1180, 570), radius=24, fill=(32, 38, 64, 255), outline=(255, 105, 180, 180), width=3)
+    d.rounded_rectangle((830, 215, 1180, 575), radius=24, fill=(32, 38, 64, 255), outline=(255, 105, 180, 180), width=3)
     pfp = _circle_pfp(pfp_bytes, size=270, ring=(255, 105, 180, 255))
     bg.paste(pfp, (1005 - pfp.width // 2, 395 - pfp.height // 2), pfp)
     return _export(bg, "profile.jpg")
 
 
+# 2. Welcome Card
 def generate_4k_welcome(user_name: str, group_name: str, pfp_bytes: BytesIO = None) -> BytesIO:
     bg = _base_canvas(accent=(255, 105, 180, 220))
     d = ImageDraw.Draw(bg)
     d.text((75, 84), "NEW MEMBER ARRIVAL", font=_font(34), fill=(255, 182, 193, 255), anchor="lm")
     d.text((1200, 84), "WELCOME", font=_font(30), fill=(100, 220, 255, 255), anchor="rm")
-
     pfp = _circle_pfp(pfp_bytes, size=220, ring=(255, 105, 180, 255))
     bg.paste(pfp, (640 - pfp.width // 2, 165), pfp)
-
     d.text((640, 445), f"Welcome, {_clean(user_name)[:22]}!", font=_font(48), fill=(255, 255, 255, 255), anchor="mm")
     d.text((640, 515), f"To {_clean(group_name)[:32]}", font=_font(32), fill=(173, 216, 230, 255), anchor="mm")
     return _export(bg, "welcome.jpg")
 
 
+# 3. AniList Encyclopedia Card
 def generate_4k_anime_card(title: str, score: str, genres: str, status: str, cover_bytes: BytesIO = None) -> BytesIO:
     bg = _base_canvas(accent=(255, 190, 90, 220))
     d = ImageDraw.Draw(bg)
     d.text((75, 84), "RUKA ANIME ENCYCLOPEDIA", font=_font(34), fill=(255, 215, 100, 255), anchor="lm")
     d.text((1200, 84), _clean(status).upper(), font=_font(30), fill=(255, 105, 180, 255), anchor="rm")
-
     if cover_bytes:
-        cover_bytes.seek(0)
-        cover = Image.open(cover_bytes).convert("RGBA").resize((300, 430), Image.Resampling.BILINEAR)
-        d.rounded_rectangle((72, 152, 388, 598), radius=18, outline=(255, 215, 100, 220), width=4)
-        bg.paste(cover, (80, 160))
-
+        try:
+            cover_bytes.seek(0)
+            cover = Image.open(cover_bytes).convert("RGBA").resize((300, 430), Image.Resampling.BILINEAR)
+            d.rounded_rectangle((72, 152, 388, 598), radius=18, outline=(255, 215, 100, 220), width=4)
+            bg.paste(cover, (80, 160))
+        except Exception:
+            pass
     d.text((440, 210), _clean(title)[:26], font=_font(44), fill=(255, 255, 255, 255), anchor="lm")
     d.line((440, 255, 1180, 255), fill=(90, 105, 150, 180), width=2)
     d.text((440, 315), f"Rating:  {_clean(score)}", font=_font(30), fill=(255, 215, 100, 255), anchor="lm")
@@ -119,7 +130,8 @@ def generate_4k_anime_card(title: str, score: str, genres: str, status: str, cov
     return _export(bg, "anime.jpg")
 
 
-def generate_family_tree(user_name: str, user_pfp: BytesIO | None, spouse_name: str = None, spouse_pfp: BytesIO | None = None, members: list[tuple[str, str, BytesIO | None]] = None) -> BytesIO:
+# 4. Visual Pillow Family Tree (With Marriage Duration!)
+def generate_family_tree(user_name: str, user_pfp: BytesIO | None, spouse_name: str = None, spouse_pfp: BytesIO | None = None, members: list[tuple[str, str, BytesIO | None]] = None, married_dur: str = "") -> BytesIO:
     bg = _base_canvas(accent=(140, 230, 170, 220))
     d = ImageDraw.Draw(bg)
     d.text((75, 84), f"{_clean(user_name).upper()}'S FAMILY TREE", font=_font(34), fill=(160, 255, 190, 255), anchor="lm")
@@ -128,7 +140,7 @@ def generate_family_tree(user_name: str, user_pfp: BytesIO | None, spouse_name: 
     if spouse_name:
         ux, sx = 440, 840
         d.line((ux, 240, sx, 240), fill=(255, 105, 180, 255), width=6)
-        d.text((640, 215), "MARRIED", font=_font(20), fill=(255, 182, 193, 255), anchor="mm")
+        d.text((640, 212), f"MARRIED {married_dur}".strip(), font=_font(18), fill=(255, 182, 193, 255), anchor="mm")
         sp = _circle_pfp(spouse_pfp, size=140, ring=(255, 105, 180, 255))
         bg.paste(sp, (sx - sp.width // 2, 240 - sp.height // 2), sp)
         d.text((sx, 335), f"{_clean(spouse_name)[:14]} (Spouse)", font=_font(22), fill=(255, 255, 255, 255), anchor="mm")
@@ -143,66 +155,37 @@ def generate_family_tree(user_name: str, user_pfp: BytesIO | None, spouse_name: 
     if members:
         d.line((640, 355, 640, 410), fill=(140, 230, 170, 255), width=5)
         xs = [640] if len(members) == 1 else ([440, 840] if len(members) == 2 else ([320, 640, 960] if len(members) == 3 else [230, 500, 780, 1050]))
-        if len(xs) > 1:
-            d.line((xs[0], 410, xs[-1], 410), fill=(140, 230, 170, 255), width=5)
+        if len(xs) > 1: d.line((xs[0], 410, xs[-1], 410), fill=(140, 230, 170, 255), width=5)
         for x, (m_name, rel, m_pfp) in zip(xs, members):
             d.line((x, 410, x, 450), fill=(140, 230, 170, 255), width=5)
             mp = _circle_pfp(m_pfp, size=115, ring=(140, 230, 170, 255))
             bg.paste(mp, (x - mp.width // 2, 505 - mp.height // 2), mp)
             d.text((x, 588), f"{_clean(m_name)[:12]} ({rel})", font=_font(20), fill=(220, 255, 230, 255), anchor="mm")
     else:
-        d.text((640, 480), "No children or siblings yet! Use /adopt or /sibling", font=_font(26), fill=(180, 200, 220, 220), anchor="mm")
+        d.text((640, 480), "No relatives yet! Use /adopt, /sibling, /makemom or /makedad", font=_font(24), fill=(180, 200, 220, 220), anchor="mm")
 
     return _export(bg, "tree.jpg")
 
 
-def generate_shop_banner(user_name: str, coins: int, ruka_bytes: BytesIO = None) -> BytesIO:
+# 5. 15-Hour Rotating Gear Shop Banner
+def generate_shop_banner(gems: int, items: list[dict], rem_str: str, ruka_bytes: BytesIO = None) -> BytesIO:
     bg = _base_canvas(accent=(255, 215, 100, 220))
     d = ImageDraw.Draw(bg)
-    d.text((75, 84), "RUKA'S PREMIUM SHOP", font=_font(36), fill=(255, 215, 100, 255), anchor="lm")
-    d.text((1200, 84), f"WALLET: {coins} COINS", font=_font(30), fill=(140, 255, 180, 255), anchor="rm")
+    d.text((75, 84), "RUKA'S 15H GEAR SHOP", font=_font(34), fill=(255, 215, 100, 255), anchor="lm")
+    d.text((1200, 84), f"RESETS {rem_str}  |  {gems} GEMS", font=_font(24), fill=(140, 255, 180, 255), anchor="rm")
 
     if ruka_bytes:
         rp = _circle_pfp(ruka_bytes, size=230, ring=(255, 105, 180, 255))
         bg.paste(rp, (1040 - rp.width // 2, 340 - rp.height // 2), rp)
         d.text((1040, 485), "Shopkeeper Ruka", font=_font(24), fill=(255, 182, 193, 255), anchor="mm")
-        d.text((1040, 525), "Try /waifushop (12h)", font=_font(20), fill=(255, 215, 100, 255), anchor="mm")
+        d.text((1040, 520), "Gear Switches /15h", font=_font(20), fill=(255, 215, 100, 255), anchor="mm")
 
-    items = [
-        ("Katana Blade", "5000 C", "+20% Duel & +40 Boss DMG"),
-        ("Heavy Armor", "3000 C", "Blocks /rob & Boss reflect"),
-        ("Lucky Clover", "2000 C", "Boosts Gacha SSR odds"),
-        ("Gold Ring", "1500 C", "+100 Bonus Daily Coins"),
-        ("Energy Drink", "800 C", "+150 Instant XP"),
-    ]
     y = 175
-    for name, price, perk in items:
-        d.rounded_rectangle((75, y, 830, y + 72), radius=14, fill=(34, 40, 68, 255), outline=(90, 105, 160, 160), width=2)
-        d.text((100, y + 36), name, font=_font(28), fill=(255, 255, 255, 255), anchor="lm")
-        d.text((390, y + 36), perk, font=_font(22), fill=(180, 210, 245, 255), anchor="lm")
-        d.text((805, y + 36), price, font=_font(26), fill=(255, 215, 100, 255), anchor="rm")
-        y += 86
+    for it in items[:4]:
+        d.rounded_rectangle((75, y, 830, y + 88), radius=14, fill=(34, 40, 68, 255), outline=(90, 105, 160, 160), width=2)
+        d.text((100, y + 30), _clean(it["name"]), font=_font(28), fill=(255, 255, 255, 255), anchor="lm")
+        d.text((100, y + 64), _clean(it["desc"]), font=_font(20), fill=(180, 210, 245, 255), anchor="lm")
+        d.text((805, y + 44), f"{it['price']} G", font=_font(28), fill=(255, 215, 100, 255), anchor="rm")
+        y += 106
 
     return _export(bg, "shop.jpg")
-def generate_waifushop_banner(coins: int, items: list[dict], rem_str: str, ruka_bytes: BytesIO = None) -> BytesIO:
-    bg = _base_canvas(accent=(255, 105, 180, 220))
-    d = ImageDraw.Draw(bg)
-    d.text((75, 84), "12H EXCLUSIVE WAIFU SHOP", font=_font(34), fill=(255, 182, 193, 255), anchor="lm")
-    d.text((1200, 84), f"RESETS IN {rem_str}  |  {coins} C", font=_font(26), fill=(255, 215, 100, 255), anchor="rm")
-
-    if ruka_bytes:
-        rp = _circle_pfp(ruka_bytes, size=230, ring=(255, 105, 180, 255))
-        bg.paste(rp, (1040 - rp.width // 2, 340 - rp.height // 2), rp)
-        d.text((1040, 485), "Shopkeeper Ruka", font=_font(24), fill=(255, 182, 193, 255), anchor="mm")
-        d.text((1040, 520), "Limited Rotation", font=_font(20), fill=(173, 216, 230, 255), anchor="mm")
-
-    y = 185
-    for it in items:
-        d.rounded_rectangle((75, y, 830, y + 115), radius=16, fill=(34, 40, 68, 255), outline=(255, 105, 180, 160), width=2)
-        d.text((100, y + 38), _clean(it["name"])[:22], font=_font(32), fill=(255, 255, 255, 255), anchor="lm")
-        d.text((100, y + 80), f"{_clean(it['anime'])}  •  {it['power']} PWR", font=_font(22), fill=(180, 210, 245, 255), anchor="lm")
-        d.text((805, y + 40), f"{it['price']} C", font=_font(30), fill=(255, 215, 100, 255), anchor="rm")
-        d.text((805, y + 80), _clean(it["rarity"]).upper(), font=_font(20), fill=(255, 182, 193, 255), anchor="rm")
-        y += 135
-
-    return _export(bg, "waifushop.jpg")
