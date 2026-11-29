@@ -11,36 +11,70 @@ from RUKA.utils.db import (
 from RUKA.utils.image_gen import generate_family_tree, generate_waifushop_banner
 
 router = Router()
-
 RUKA_PIC = "https://ganga--link--ghhzdp9sv8hk.code.run/i/s0s0y8txhk.jpg"
 RUKA_CACHE: bytes | None = None
 
-# Verified Danbooru/Safebooru tags -> 100% Matched Character & Image!
+# 42 Verified Waifus + 15 Verified Husbandos (57 Total!)
 WAIFU_POOL = [
     ("Ruka Sarashina", "ruka_sarashina", "Rent-a-Girlfriend"),
+    ("Chizuru Mizuhara", "mizuhara_chizuru", "Rent-a-Girlfriend"),
     ("Emilia", "emilia_(re:zero)", "Re:Zero"),
     ("Rem", "rem_(re:zero)", "Re:Zero"),
+    ("Ram", "ram_(re:zero)", "Re:Zero"),
     ("Zero Two", "zero_two_(darling_in_the_franxx)", "Darling in the FranXX"),
     ("Makima", "makima_(chainsaw_man)", "Chainsaw Man"),
+    ("Power", "power_(chainsaw_man)", "Chainsaw Man"),
     ("Marin Kitagawa", "kitagawa_marin", "My Dress-Up Darling"),
     ("Yor Forger", "yor_briar", "Spy x Family"),
     ("Raiden Shogun", "raiden_shogun", "Genshin Impact"),
     ("Hu Tao", "hu_tao_(genshin_impact)", "Genshin Impact"),
+    ("Ganyu", "ganyu_(genshin_impact)", "Genshin Impact"),
+    ("Keqing", "keqing_(genshin_impact)", "Genshin Impact"),
+    ("Furina", "furina_(genshin_impact)", "Genshin Impact"),
+    ("Kafka", "kafka_(honkai:_star_rail)", "Honkai: Star Rail"),
+    ("Firefly", "firefly_(honkai:_star_rail)", "Honkai: Star Rail"),
     ("Mitsuri Kanroji", "kanroji_mitsuri", "Demon Slayer"),
     ("Shinobu Kocho", "kochou_shinobu", "Demon Slayer"),
+    ("Nezuko Kamado", "kamado_nezuko", "Demon Slayer"),
     ("Mai Sakurajima", "sakurajima_mai", "Bunny Girl Senpai"),
     ("Asuna Yuuki", "asuna_(sao)", "Sword Art Online"),
     ("Esdeath", "esdeath", "Akame ga Kill!"),
     ("Frieren", "frieren", "Sousou no Frieren"),
+    ("Fern", "fern_(sousou_no_frieren)", "Sousou no Frieren"),
+    ("Mikasa Ackerman", "mikasa_ackerman", "Attack on Titan"),
+    ("Hinata Hyuga", "hyuuga_hinata", "Naruto"),
+    ("Tsunade", "tsunade_(naruto)", "Naruto"),
+    ("Nami", "nami_(one_piece)", "One Piece"),
+    ("Nico Robin", "nico_robin", "One Piece"),
+    ("Boa Hancock", "boa_hancock", "One Piece"),
+    ("Erza Scarlet", "erza_scarlet", "Fairy Tail"),
+    ("Lucy Heartfilia", "lucy_heartfilia", "Fairy Tail"),
+    ("Megumin", "megumin", "KonoSuba"),
+    ("Aqua", "aqua_(konosuba)", "KonoSuba"),
+    ("Violet Evergarden", "violet_evergarden", "Violet Evergarden"),
+    ("Kurisu Makise", "makise_kurisu", "Steins;Gate"),
+    ("Saber", "altria_pendragon", "Fate Series"),
+    ("Rin Tohsaka", "tohsaka_rin", "Fate Series"),
+    ("Kaguya Shinomiya", "shinomiya_kaguya", "Kaguya-sama"),
+    ("Ai Hoshino", "hoshino_ai", "Oshi no Ko"),
+    ("Momo Ayase", "ayase_momo", "Dandadan"),
 ]
 HUSBANDO_POOL = [
     ("Satoru Gojo", "gojo_satoru", "Jujutsu Kaisen"),
-    ("Levi Ackerman", "levi_ackerman", "Attack on Titan"),
+    ("Suguru Geto", "getou_suguru", "Jujutsu Kaisen"),
     ("Megumi Fushiguro", "fushiguro_megumi", "Jujutsu Kaisen"),
+    ("Toji Fushiguro", "fushiguro_toji", "Jujutsu Kaisen"),
+    ("Levi Ackerman", "levi_ackerman", "Attack on Titan"),
     ("Roronoa Zoro", "roronoa_zoro", "One Piece"),
+    ("Trafalgar Law", "trafalgar_law", "One Piece"),
     ("Loid Forger", "loid_forger", "Spy x Family"),
     ("Killua Zoldyck", "killua_zoldyck", "Hunter x Hunter"),
     ("Sung Jin-Woo", "sung_jin-woo", "Solo Leveling"),
+    ("Itachi Uchiha", "uchiha_itachi", "Naruto"),
+    ("Kakashi Hatake", "hatake_kakashi", "Naruto"),
+    ("Giyu Tomioka", "tomioka_giyuu", "Demon Slayer"),
+    ("Zhongli", "zhongli_(genshin_impact)", "Genshin Impact"),
+    ("Xiao", "xiao_(genshin_impact)", "Genshin Impact"),
 ]
 RARITIES = [
     ("Common", "⚪", 50, (1000, 2200)), ("Rare", "🔵", 28, (2300, 3800)),
@@ -63,8 +97,7 @@ async def _ruka_bytes() -> BytesIO | None:
     try:
         async with aiohttp.ClientSession() as s:
             async with s.get(RUKA_PIC, timeout=10) as r:
-                if r.status == 200:
-                    RUKA_CACHE = await r.read(); return BytesIO(RUKA_CACHE)
+                if r.status == 200: RUKA_CACHE = await r.read(); return BytesIO(RUKA_CACHE)
     except Exception: pass
     return None
 
@@ -220,17 +253,15 @@ async def family_tree_cmd(message: Message):
     await message.answer_photo(BufferedInputFile(img.getvalue(), filename="tree.jpg"), caption=f"🌳 {u.full_name}'s Family Tree", parse_mode=None)
 
 
-# --- 3. MATCHED WAIFU & HUSBANDO GACHA (Danbooru + Safebooru SFW) ---
+# --- 3. TOP-FAVORITED MATCHED ART (Danbooru order:favcount + Konachan order:score) ---
 async def _pull_char_art(tag: str) -> str | None:
-    # 1. Danbooru SFW (cleanest, exact character match!)
-    db = await _fetch_json(f"https://danbooru.donmai.us/posts.json?tags={tag}+rating:general+solo&limit=20")
+    db = await _fetch_json(f"https://danbooru.donmai.us/posts.json?tags={tag}+rating:general+order:favcount&limit=15")
     if isinstance(db, list):
         urls = [p.get("large_file_url") or p.get("file_url") for p in db if (p.get("large_file_url") or p.get("file_url", "")).endswith((".jpg", ".png", ".jpeg"))]
         if urls: return random.choice(urls)
-    # 2. Safebooru exact tag fallback
-    sb = await _fetch_json(f"https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&limit=20&tags={tag}+rating:general")
-    if isinstance(sb, list):
-        urls = [p.get("file_url") for p in sb if p.get("file_url", "").endswith((".jpg", ".png", ".jpeg"))]
+    kc = await _fetch_json(f"https://konachan.net/post.json?tags={tag}+rating:safe+order:score&limit=15")
+    if isinstance(kc, list):
+        urls = [p.get("sample_url") or p.get("file_url") for p in kc if (p.get("sample_url") or p.get("file_url", "")).endswith((".jpg", ".png", ".jpeg"))]
         if urls: return random.choice(urls)
     return None
 
@@ -283,15 +314,15 @@ async def gacha_spin_cb(query: CallbackQuery):
 
     if count == 1:
         cid, name, anime, rarity, emoji, power, ctype, url = saved[0]
-        cap = f"✨ {query.from_user.full_name} pulled a {ctype}!\n\n🆔 #{cid}: {name}\n📺 {anime}\n(RARITY: {emoji} {rarity.upper()} | ⚡ {power})"
+        cap = f"✨ {query.from_user.full_name} pulled a {ctype}!\n\n🌸 {cid}: {name}\n📺 {anime}\n(RARITY: {emoji} {rarity})"
         await (query.message.answer_photo(url, caption=cap, parse_mode=None) if url else query.message.answer(cap, parse_mode=None))
     else:
-        summary = [f"⚡ 10x Spin (-450 💎) for {query.from_user.full_name}:\n"] + [f"• #{c[0]} {c[4]} {c[1]} ({c[2]}) — ⚡{c[5]}" for c in saved] + [f"\n🌟 Best: {best[4]} {best[0]} ({best[3]})"]
+        summary = [f"⚡ 10x Spin (-450 💎) for {query.from_user.full_name}:\n"] + [f"• #{c[0]} {c[4]} {c[1]} ({c[2]})" for c in saved] + [f"\n🌟 Best: {best[4]} {best[0]} ({best[3]})"]
         cap = "\n".join(summary)[:1000]
         await (query.message.answer_photo(best_url, caption=cap, parse_mode=None) if best_url else query.message.answer(cap, parse_mode=None))
 
 
-# --- 4. 12-HOUR EXCLUSIVE WAIFU SHOP (With Custom Pillow Shop Banner!) ---
+# --- 4. 12-HOUR EXCLUSIVE WAIFU SHOP ---
 def _get_12h_shop():
     epoch = int(time.time() // 43200)
     rem = 43200 - (int(time.time()) % 43200)
@@ -338,7 +369,7 @@ async def waifu_shop_buy(query: CallbackQuery):
     await update_user_stats(uid, coins=-it["price"])
     url = await _pull_char_art(it["tag"]) or ""
     cid = await add_gacha_card(uid, it["name"], it["ctype"], it["anime"], it["rarity"], it["power"], url)
-    cap = f"🛍️ Purchased Exclusive Card!\n\n🆔 #{cid}: {it['name']} ({it['ctype']})\n📺 {it['anime']}\n(RARITY: {it['rarity']} | ⚡ {it['power']})"
+    cap = f"🛍️ Purchased Exclusive {it['ctype']}!\n\n🌸 {cid}: {it['name']}\n📺 {it['anime']}\n(RARITY: {it['rarity']})"
     await (query.message.answer_photo(url, caption=cap, parse_mode=None) if url else query.message.answer(cap, parse_mode=None))
 
 
@@ -360,10 +391,10 @@ def _format_collection(cards: list[dict], name: str, mode: str = "series") -> tu
         for c in filtered[:25]: by_s.setdefault(c["anime"], []).append(c)
         for s_name, clist in by_s.items():
             lines.append(f"↪ {s_name}")
-            for c in clist: lines.append(f"  | #{c['card_id']} | {c['rarity']} {c['card_name']} (⚡{c['power']})")
+            for c in clist: lines.append(f"  | #{c['card_id']} | {c['rarity']} {c['card_name']}")
     else:
         for c in filtered[:25]:
-            lines.append(f"• #{c['card_id']} | {c['rarity']} {c['card_name']} ({c['anime']}) — ⚡{c['power']}")
+            lines.append(f"• #{c['card_id']} | {c['rarity']} {c['card_name']} ({c['anime']})")
     if not filtered: lines.append("No cards match this filter yet!")
     lines.append("\nUse /view <id or name> to inspect any card!")
 
@@ -397,7 +428,7 @@ async def view_card_cmd(message: Message):
     q = p[1].lstrip("#").strip().lower()
     f = next((c for c in await get_user_cards(message.from_user.id) if str(c["card_id"]) == q or q in c["card_name"].lower()), None)
     if not f: return await message.answer("❌ Card not found!")
-    cap = f"🃏 Card #{f['card_id']}: {f['card_name']} ({f['char_type']})\n📺 {f['anime']}\n(RARITY: {f['rarity']} | ⚡ {f['power']} PWR)"
+    cap = f"🃏 {f['card_id']}: {f['card_name']} ({f['char_type']})\n📺 {f['anime']}\n(RARITY: {f['rarity']})"
     await (message.answer_photo(f["image_url"], caption=cap, parse_mode=None) if f.get("image_url") else message.answer(cap, parse_mode=None))
 
 
