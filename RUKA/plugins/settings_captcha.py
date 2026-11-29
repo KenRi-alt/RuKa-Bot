@@ -3,8 +3,9 @@ from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, ChatJoinRequest, ChatPermissions, InlineKeyboardMarkup, InlineKeyboardButton
 from RUKA.utils.db import (
-    get_pool, get_chat_settings, toggle_setting, set_chat_field, add_filter, remove_filter,
-    get_filters, disable_cmd, enable_cmd, get_disabled_cmds, get_chat_fed, is_fbanned, get_log_channel
+    get_pool, get_chat_settings, toggle_setting, set_chat_field, set_bot_config,
+    add_filter, remove_filter, get_filters, disable_cmd, enable_cmd,
+    get_disabled_cmds, get_chat_fed, is_fbanned, get_log_channel
 )
 
 router = Router()
@@ -16,21 +17,22 @@ async def _is_adm(m: Message, notify: bool = True) -> bool:
     if m.sender_chat and m.sender_chat.id == m.chat.id: return True
     mem = await m.bot.get_chat_member(m.chat.id, m.from_user.id)
     if mem.status in ("creator", "administrator"): return True
-    if notify: await m.answer("❌ You must be an admin to use this command!")
+    if notify: await m.reply("❌ You must be an admin to use this command!")
     return False
 
 
 def _settings_markup(s: dict) -> InlineKeyboardMarkup:
+    st = lambda v: "success" if v else "danger"
     ic = lambda v: "✅" if v else "❌"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"{ic(s['captcha'])} CAPTCHA", callback_data="set_captcha"),
-         InlineKeyboardButton(text=f"{ic(s['antiraid'])} Anti-Raid", callback_data="set_antiraid")],
-        [InlineKeyboardButton(text=f"{ic(s['antilink'])} Anti-Link", callback_data="set_antilink"),
-         InlineKeyboardButton(text=f"{ic(s['nightmode'])} Night Mode", callback_data="set_nightmode")],
-        [InlineKeyboardButton(text=f"{ic(s['cleanservice'])} Clean Service", callback_data="set_cleanservice"),
-         InlineKeyboardButton(text=f"{ic(s['cleancommand'])} Clean Cmds", callback_data="set_cleancommand")],
-        [InlineKeyboardButton(text=f"{ic(s['welcome'])} Welcome", callback_data="set_welcome"),
-         InlineKeyboardButton(text="❌ Close", callback_data="set_close")],
+        [InlineKeyboardButton(text=f"{ic(s['captcha'])} CAPTCHA", callback_data="set_captcha", style=st(s['captcha'])),
+         InlineKeyboardButton(text=f"{ic(s['antiraid'])} Anti-Raid", callback_data="set_antiraid", style=st(s['antiraid']))],
+        [InlineKeyboardButton(text=f"{ic(s['antilink'])} Anti-Link", callback_data="set_antilink", style=st(s['antilink'])),
+         InlineKeyboardButton(text=f"{ic(s['nightmode'])} Night Mode", callback_data="set_nightmode", style=st(s['nightmode']))],
+        [InlineKeyboardButton(text=f"{ic(s['cleanservice'])} Clean Service", callback_data="set_cleanservice", style=st(s['cleanservice'])),
+         InlineKeyboardButton(text=f"{ic(s['cleancommand'])} Clean Cmds", callback_data="set_cleancommand", style=st(s['cleancommand']))],
+        [InlineKeyboardButton(text=f"{ic(s['welcome'])} Welcome", callback_data="set_welcome", style=st(s['welcome'])),
+         InlineKeyboardButton(text="❌ Close", callback_data="set_close", style="danger")],
     ])
 
 
@@ -38,7 +40,7 @@ def _settings_markup(s: dict) -> InlineKeyboardMarkup:
 async def settings_panel(message: Message):
     if not await _is_adm(message): return
     s = await get_chat_settings(message.chat.id)
-    await message.answer(f"⚙️ {message.chat.title} — Security & Settings", reply_markup=_settings_markup(s), parse_mode=None)
+    await message.reply(f"⚙️ {message.chat.title} — Security & Settings", reply_markup=_settings_markup(s), parse_mode=None)
 
 
 @router.callback_query(F.data.startswith("set_"))
@@ -56,12 +58,26 @@ async def settings_callbacks(query: CallbackQuery):
         except Exception: pass
 
 
+@router.message(Command("setwelcome", "resetwelcome", prefix="/!"), F.chat.type.in_({"group", "supergroup"}))
+async def welcome_config_cmds(message: Message):
+    if not await _is_adm(message): return
+    cmd = message.text.split()[0].lstrip("/!").lower()
+    if cmd == "resetwelcome":
+        await set_bot_config(f"welcome_{message.chat.id}", None)
+        return await message.reply("🌸 Welcome message reset to default!")
+    p = message.text.split(None, 1)
+    if len(p) < 2:
+        return await message.reply("Usage: `/setwelcome Hey {mention}, welcome to {chat}!`")
+    await set_bot_config(f"welcome_{message.chat.id}", p[1])
+    await message.reply("🌸 Custom welcome message saved! (Use `{mention}`, `{name}`, `{chat}`)")
+
+
 @router.message(Command("captcha", "antiraid", "cleanservice", "cleancommand", prefix="/!"), F.chat.type.in_({"group", "supergroup"}))
 async def quick_toggle_cmd(message: Message):
     if not await _is_adm(message): return
     cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
     new_val = await toggle_setting(message.chat.id, cmd)
-    await message.answer(f"🛡️ **{cmd.capitalize()}** is now **{'ON ✅' if new_val else 'OFF ❌'}**!")
+    await message.reply(f"🛡️ **{cmd.capitalize()}** is now **{'ON ✅' if new_val else 'OFF ❌'}**!")
 
 
 @router.message(Command("captchamode", prefix="/!"), F.chat.type.in_({"group", "supergroup"}))
@@ -70,8 +86,8 @@ async def captchamode_cmd(message: Message):
     p = message.text.split()
     if len(p) > 1 and p[1].lower() in ("button", "math"):
         await set_chat_field(message.chat.id, "captcha_mode", p[1].lower())
-        return await message.answer(f"🛡️ CAPTCHA mode saved as **{p[1].lower()}**!")
-    await message.answer("Usage: `/captchamode button` or `/captchamode math`")
+        return await message.reply(f"🛡️ CAPTCHA mode saved as **{p[1].lower()}**!")
+    await message.reply("Usage: `/captchamode button` or `/captchamode math`")
 
 
 @router.message(Command("autoapprove", prefix="/!"), F.chat.type.in_({"group", "supergroup"}))
@@ -80,7 +96,7 @@ async def autoapprove_cmd(message: Message):
     p = message.text.split()
     off = len(p) > 1 and p[1].lower() in ("off", "no")
     await set_chat_field(message.chat.id, "auto_approve", not off)
-    await message.answer("🚪 Join Request Auto-Approve: **OFF ❌**" if off else "🚪 Join Request Auto-Approve: **ON ✅**")
+    await message.reply("🚪 Join Request Auto-Approve: **OFF ❌**" if off else "🚪 Join Request Auto-Approve: **ON ✅**")
 
 
 @router.chat_join_request()
@@ -98,13 +114,13 @@ async def topic_cmds(message: Message):
     try:
         if cmd == "newtopic":
             p = message.text.split(None, 1)
-            if len(p) < 2: return await message.answer("Usage: `/newtopic <Topic Name>`")
+            if len(p) < 2: return await message.reply("Usage: `/newtopic <Topic Name>`")
             t = await message.bot.create_forum_topic(message.chat.id, name=p[1][:128])
-            return await message.answer(f"🧵 Created topic **{t.name}**!")
-        if not message.message_thread_id: return await message.answer("❌ Run this inside a Forum Topic!")
-        if cmd == "closetopic": await message.bot.close_forum_topic(message.chat.id, message.message_thread_id); await message.answer("🔒 Topic closed!")
-        else: await message.bot.reopen_forum_topic(message.chat.id, message.message_thread_id); await message.answer("🔓 Topic reopened!")
-    except Exception as e: await message.answer(f"❌ Topic failed: {e}", parse_mode=None)
+            return await message.reply(f"🧵 Created topic **{t.name}**!")
+        if not message.message_thread_id: return await message.reply("❌ Run this inside a Forum Topic!")
+        if cmd == "closetopic": await message.bot.close_forum_topic(message.chat.id, message.message_thread_id); await message.reply("🔒 Topic closed!")
+        else: await message.bot.reopen_forum_topic(message.chat.id, message.message_thread_id); await message.reply("🔓 Topic reopened!")
+    except Exception as e: await message.reply(f"❌ Topic failed: {e}", parse_mode=None)
 
 
 @router.message(F.new_chat_members)
@@ -118,7 +134,7 @@ async def on_user_join(message: Message):
     for user in message.new_chat_members:
         if user.is_bot: continue
         if fed_id and (reason := await is_fbanned(fed_id, user.id)):
-            try: await message.bot.ban_chat_member(cid, user.id); await message.answer(f"🌐 Fed-Banned Blocked: {user.full_name} ({reason})", parse_mode=None)
+            try: await message.bot.ban_chat_member(cid, user.id); await message.reply(f"🌐 Fed-Banned Blocked: {user.full_name} ({reason})", parse_mode=None)
             except Exception: pass
             continue
         if s.get("antiraid"):
@@ -132,12 +148,12 @@ async def on_user_join(message: Message):
                 if mode == "math":
                     a, b = random.randint(1, 9), random.randint(1, 9); ans = a + b
                     opts = [ans, ans + random.randint(1, 3), max(1, ans - random.randint(1, 3))]; random.shuffle(opts)
-                    btns = [[InlineKeyboardButton(text=str(o), callback_data=f"cap_{user.id}_{1 if o == ans else 0}") for o in opts]]
+                    btns = [[InlineKeyboardButton(text=str(o), callback_data=f"cap_{user.id}_{1 if o == ans else 0}", style="primary") for o in opts]]
                     txt = f"🛡️ Math Verification: {user.full_name}, solve {a} + {b} = ? within 2 mins:"
                 else:
-                    btns = [[InlineKeyboardButton(text="✅ I'm Human!", callback_data=f"cap_{user.id}_1")]]
+                    btns = [[InlineKeyboardButton(text="✅ I'm Human!", callback_data=f"cap_{user.id}_1", style="success")]]
                     txt = f"🛡️ Verification Required: {user.full_name}, tap below within 2 mins:"
-                cap_msg = await message.answer(txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=btns), parse_mode=None)
+                cap_msg = await message.reply(txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=btns), parse_mode=None)
                 asyncio.create_task(_captcha_timeout(message.bot, cid, user.id, cap_msg.message_id))
             except Exception: pass
 
@@ -172,13 +188,13 @@ async def disable_cmds(message: Message):
     cmd = message.text.split()[0].lstrip("/!").lower()
     if cmd == "disabled":
         cmds = await get_disabled_cmds(message.chat.id)
-        return await message.answer("🚫 **Disabled:**\n• " + "\n• ".join(cmds) if cmds else "✅ None disabled.")
+        return await message.reply("🚫 **Disabled:**\n• " + "\n• ".join(cmds) if cmds else "✅ None disabled.")
     if not await _is_adm(message): return
     p = message.text.split()
-    if len(p) < 2: return await message.answer(f"Usage: `/{cmd} gacha`")
+    if len(p) < 2: return await message.reply(f"Usage: `/{cmd} gacha`")
     tgt = p[1].lstrip("/!").lower()
-    if cmd == "disable": await disable_cmd(message.chat.id, tgt); await message.answer(f"🚫 Disabled `/{tgt}`.")
-    else: await enable_cmd(message.chat.id, tgt); await message.answer(f"✅ Enabled `/{tgt}`.")
+    if cmd == "disable": await disable_cmd(message.chat.id, tgt); await message.reply(f"🚫 Disabled `/{tgt}`.")
+    else: await enable_cmd(message.chat.id, tgt); await message.reply(f"✅ Enabled `/{tgt}`.")
 
 
 @router.message(Command("filter", "stop", "stopall", "filters", prefix="/!"), F.chat.type.in_({"group", "supergroup"}))
@@ -186,17 +202,17 @@ async def filter_cmds(message: Message):
     cmd = message.text.split()[0].lstrip("/!").lower()
     if cmd == "filters":
         flts = await get_filters(message.chat.id)
-        return await message.answer("📝 **Filters:**\n• " + "\n• ".join(flts.keys()) if flts else "📝 No active filters.")
+        return await message.reply("📝 **Filters:**\n• " + "\n• ".join(flts.keys()) if flts else "📝 No active filters.")
     if not await _is_adm(message): return
     if cmd == "stopall":
         pool = await get_pool()
         async with pool.acquire() as conn: await conn.execute("DELETE FROM chat_filters WHERE chat_id=$1", message.chat.id)
-        return await message.answer("🗑️ Removed ALL filters!")
+        return await message.reply("🗑️ Removed ALL filters!")
     if cmd == "filter":
         p = message.text.split(None, 2)
-        if len(p) < 3: return await message.answer("Usage: `/filter <word> <reply>`")
-        await add_filter(message.chat.id, p[1].lower(), p[2]); await message.answer(f"✨ Filter added for `{p[1].lower()}`!")
+        if len(p) < 3: return await message.reply("Usage: `/filter <word> <reply>`")
+        await add_filter(message.chat.id, p[1].lower(), p[2]); await message.reply(f"✨ Filter added for `{p[1].lower()}`!")
     elif cmd == "stop":
         p = message.text.split()
-        if len(p) < 2: return await message.answer("Usage: `/stop <word>`")
-        await remove_filter(message.chat.id, p[1].lower()); await message.answer(f"🗑️ Filter `{p[1].lower()}` removed!")
+        if len(p) < 2: return await message.reply("Usage: `/stop <word>`")
+        await remove_filter(message.chat.id, p[1].lower()); await message.reply(f"🗑️ Filter `{p[1].lower()}` removed!")
