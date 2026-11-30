@@ -1,4 +1,4 @@
-import re, time, html, random, aiohttp
+import os, re, time, html, random, aiohttp
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -9,6 +9,14 @@ MEDIA_CACHE: dict[int, dict] = {}
 SEARCH_CACHE: dict[str, list[dict]] = {}
 CHAR_CACHE: dict[str, list[dict]] = {}
 AL_USER_CACHE: dict[str, dict] = {}
+ANILIST_CLIENT_ID = os.getenv("ANILIST_CLIENT_ID", "")
+
+QUOTES = [
+    '"A real girlfriend would never let you down!" — Ruka Sarashina',
+    '"Throughout Heaven and Earth, I alone am the honored one." — Satoru Gojo',
+    '"Whatever you lose, you will find it again." — Himura Kenshin',
+    '"Hard work is worthless for those that do not believe in themselves." — Naruto',
+]
 
 
 async def _anilist(gql: str, variables: dict = None):
@@ -43,8 +51,8 @@ def _media_card(m: dict, skey: str = None, idx: int = 0) -> tuple[str, InlineKey
     genres = ", ".join(m.get("genres", [])[:4]) or "Anime"
     tags = ", ".join(t["name"] for t in m.get("tags", [])[:4]) or "None"
     studios = ", ".join(s["name"] for s in m.get("studios", {}).get("nodes", [])[:2]) or "Unknown"
-
     sequel = next((e["node"] for e in m.get("relations", {}).get("edges", []) if e.get("relationType") == "SEQUEL"), None)
+
     cap = (
         f"🌸 <b>{title}</b>\n<i>{native}</i>\n\n"
         f"📌 <b>Format:</b> <code>{fmt}</code> • <b>Source:</b> <code>{src}</code>\n"
@@ -54,12 +62,10 @@ def _media_card(m: dict, skey: str = None, idx: int = 0) -> tuple[str, InlineKey
         f"🎭 <b>Genres:</b> <i>{html.escape(genres)}</i>\n"
         f"🏷️ <b>Tags:</b> <i>{html.escape(tags)}</i>"
     )
-
     rows = []
     r1 = [InlineKeyboardButton(text="🔗 AniList", url=m["siteUrl"], style="primary")]
-    if tr := m.get("trailer"):
-        if tr.get("site") == "youtube" and tr.get("id"):
-            r1.insert(0, InlineKeyboardButton(text="🎬 Trailer", url=f"https://youtu.be/{tr['id']}", style="danger"))
+    if (tr := m.get("trailer")) and tr.get("site") == "youtube" and tr.get("id"):
+        r1.insert(0, InlineKeyboardButton(text="🎬 Trailer", url=f"https://youtu.be/{tr['id']}", style="danger"))
     rows.append(r1)
     rows.append([
         InlineKeyboardButton(text="📖 Synopsis", callback_data=f"al_syn_{mid}", style="success"),
@@ -70,7 +76,8 @@ def _media_card(m: dict, skey: str = None, idx: int = 0) -> tuple[str, InlineKey
     if sequel:
         extra.append(InlineKeyboardButton(text="⏭️ Sequel", callback_data=f"al_load_{sequel['id']}", style="success"))
     if skey and len(SEARCH_CACHE.get(skey, [])) > 1:
-        extra.append(InlineKeyboardButton(text="➡️ Next Match", callback_data=f"al_next_{skey}_{(idx + 1) % len(SEARCH_CACHE[skey])}", style="primary"))
+        nxt = (idx + 1) % len(SEARCH_CACHE[skey])
+        extra.append(InlineKeyboardButton(text="➡️ Next Match", callback_data=f"al_next_{skey}_{nxt}", style="primary"))
     if extra: rows.append(extra)
     return cap, InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -92,7 +99,7 @@ query ($search: String, $type: MediaType, $id: Int) {
 }"""
 
 
-# --- 1. /anime & /manga (Fuzzy Search + Interactive Buttons) ---
+# --- 1. /anime & /manga ---
 @router.message(Command("anime", "manga", prefix="/!"))
 async def media_search(message: Message):
     cmd = message.text.split()[0].lstrip("/!").lower()
@@ -101,15 +108,13 @@ async def media_search(message: Message):
     mtype = "ANIME" if cmd == "anime" else "MANGA"
     items = (await _anilist(MEDIA_GQL, {"search": p[1], "type": mtype})).get("data", {}).get("Page", {}).get("media", [])
     if not items: return await message.reply(f"❌ No {cmd} found for `{p[1]}`!")
-
-    skey = f"{message.message_id}"
-    SEARCH_CACHE[skey] = items
+    skey = str(message.message_id); SEARCH_CACHE[skey] = items
     cap, btns = _media_card(items[0], skey, 0)
     pic = items[0].get("bannerImage") or items[0]["coverImage"]["extraLarge"]
     await message.reply_photo(pic, caption=cap, reply_markup=btns, parse_mode="HTML")
 
 
-# --- 2. /character <name> (Clean Bio, Age, Height, VA & Next Match!) ---
+# --- 2. /character & /staff ---
 def _char_card(c: dict, ckey: str, idx: int) -> tuple[str, InlineKeyboardMarkup]:
     shows = ", ".join((n["title"].get("english") or n["title"].get("romaji") or "") for n in c.get("media", {}).get("nodes", []))
     vas = ", ".join(va["name"]["full"] for e in c.get("media", {}).get("edges", []) for va in e.get("voiceActors", [])[:1]) or "Unknown"
@@ -120,15 +125,15 @@ def _char_card(c: dict, ckey: str, idx: int) -> tuple[str, InlineKeyboardMarkup]
         f"👤 <b>Gender:</b> <code>{c.get('gender') or '?'}</code> | 🎂 <b>Age:</b> <code>{c.get('age') or '?'}</code>\n"
         f"💖 <b>Favorites:</b> <code>{c.get('favourites', 0)}</code>\n"
         f"🎙️ <b>Voice Actor:</b> <code>{html.escape(vas)}</code>\n"
-        f"📺 <b>Series:</b> <i>{html.escape(shows or 'Anime')}</i>\n\n"
-        f"{short_desc}"
+        f"📺 <b>Series:</b> <i>{html.escape(shows or 'Anime')}</i>\n\n{short_desc}"
     )
     rows = [[
         InlineKeyboardButton(text="🔗 AniList", url=c["siteUrl"], style="primary"),
         InlineKeyboardButton(text="📖 Full Bio", callback_data=f"ch_bio_{ckey}_{idx}", style="success"),
     ]]
     if len(CHAR_CACHE.get(ckey, [])) > 1:
-        rows.append([InlineKeyboardButton(text="➡️ Next Character", callback_data=f"ch_next_{ckey}_{(idx + 1) % len(CHAR_CACHE[ckey])}", style="primary")])
+        nxt = (idx + 1) % len(CHAR_CACHE[ckey])
+        rows.append([InlineKeyboardButton(text="➡️ Next Character", callback_data=f"ch_next_{ckey}_{nxt}", style="primary")])
     return cap, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -151,52 +156,74 @@ async def char_search(message: Message):
     }"""
     chars = (await _anilist(gql, {"s": p[1]})).get("data", {}).get("Page", {}).get("characters", [])
     if not chars: return await message.reply("❌ Character not found!")
-    ckey = str(message.message_id)
-    CHAR_CACHE[ckey] = chars
+    ckey = str(message.message_id); CHAR_CACHE[ckey] = chars
     cap, btns = _char_card(chars[0], ckey, 0)
     await message.reply_photo(chars[0]["image"]["large"], caption=cap, reply_markup=btns, parse_mode="HTML")
 
 
-# --- 3. ANILIST ACCOUNT SYNC (/setanilist, /myanilist, /watching) ---
+@router.message(Command("staff", "seiyuu", prefix="/!"))
+async def staff_search(message: Message):
+    p = message.text.split(None, 1)
+    if len(p) < 2: return await message.reply("🎙️ Example: `/staff Yuuichi Nakamura`")
+    gql = """
+    query ($s: String) {
+      Staff(search: $s) {
+        name { full native } languageV2 favourites image { large } siteUrl
+        staffMedia(perPage: 5, sort: POPULARITY_DESC) { nodes { title { english romaji } } }
+      }
+    }"""
+    st = (await _anilist(gql, {"s": p[1]})).get("data", {}).get("Staff")
+    if not st: return await message.reply("❌ Staff/Voice Actor not found!")
+    works = ", ".join((n["title"].get("english") or n["title"].get("romaji") or "") for n in st["staffMedia"]["nodes"])
+    cap = (
+        f"🎙️ <b>{html.escape(st['name']['full'])}</b> ({html.escape(st['name'].get('native') or '')})\n"
+        f"🌐 <b>Language:</b> <code>{st.get('languageV2') or 'Japanese'}</code> | 💖 <b>Favs:</b> <code>{st.get('favourites', 0)}</code>\n"
+        f"🎬 <b>Known For:</b> <i>{html.escape(works or 'Anime')}</i>"
+    )
+    btn = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔗 AniList Profile", url=st["siteUrl"], style="primary")]])
+    await message.reply_photo(st["image"]["large"], caption=cap, reply_markup=btn, parse_mode="HTML")
+
+
+# --- 3. ANILIST ACCOUNT SYNC, /compare & /nextep ---
 @router.message(Command("setanilist", prefix="/!"))
 async def set_anilist_cmd(message: Message):
     p = message.text.split()
-    if len(p) < 2: return await message.reply("Usage: `/setanilist <your_anilist_username>`")
-    gql = "query ($n: String) { User(name: $n) { name } }"
-    u = (await _anilist(gql, {"n": p[1]})).get("data", {}).get("User")
+    if len(p) < 2:
+        auth_url = f"https://anilist.co/api/v2/oauth/authorize?client_id={ANILIST_CLIENT_ID}&response_type=token" if ANILIST_CLIENT_ID else "https://anilist.co/login"
+        btns = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Open AniList Website", url=auth_url, style="primary")],
+        ])
+        return await message.reply(
+            "🔗 **Link Your AniList Account**\n\n"
+            "Tap the button below to check your AniList username, then link it instantly with:\n"
+            "`/setanilist <your_username>`",
+            reply_markup=btns
+        )
+    u = (await _anilist("query ($n: String) { User(name: $n) { name } }", {"n": p[1]})).get("data", {}).get("User")
     if not u: return await message.reply(f"❌ AniList user `{p[1]}` not found!")
     await set_bot_config(f"anilist_{message.from_user.id}", u["name"])
-    await message.reply(f"✅ Linked your account to AniList user **`{u['name']}`**! Try `/myanilist` or `/watching`.")
+    await message.reply(f"✅ Linked to AniList **`{u['name']}`**! Try `/myanilist`, `/watching`, `/nextep`, or `/compare`.")
 
 
 @router.message(Command("myanilist", "anilist", "alprofile", prefix="/!"))
 async def my_anilist_cmd(message: Message):
     p = message.text.split()
-    if len(p) > 1:
-        uname = p[1]
+    if len(p) > 1: uname = p[1]
     else:
         t = message.reply_to_message.from_user if message.reply_to_message else message.from_user
         uname = await get_bot_config(f"anilist_{t.id}")
-        if not uname:
-            return await message.reply(f"❌ No AniList linked! Use `/setanilist <username>` or `/anilist <username>`.")
+        if not uname: return await message.reply("❌ No AniList linked! Use `/setanilist` or `/anilist <username>`.")
 
     gql = """
     query ($n: String) {
       User(name: $n) {
         name siteUrl avatar { large }
-        statistics {
-          anime { count episodesWatched minutesWatched meanScore }
-          manga { count chaptersRead meanScore }
-        }
-        favourites {
-          anime(perPage: 5) { nodes { title { english romaji } } }
-          characters(perPage: 5) { nodes { name { full } } }
-        }
+        statistics { anime { count episodesWatched minutesWatched meanScore } manga { count chaptersRead meanScore } }
+        favourites { anime(perPage: 5) { nodes { title { english romaji } } } characters(perPage: 5) { nodes { name { full } } } }
       }
     }"""
     u = (await _anilist(gql, {"n": uname})).get("data", {}).get("User")
     if not u: return await message.reply("❌ AniList profile not found!")
-
     AL_USER_CACHE[u["name"]] = u
     an, mg = u["statistics"]["anime"], u["statistics"]["manga"]
     days = round(an["minutesWatched"] / 1440, 1)
@@ -214,20 +241,58 @@ async def my_anilist_cmd(message: Message):
     await message.reply_photo(u["avatar"]["large"], caption=cap, reply_markup=btns, parse_mode="HTML")
 
 
-@router.message(Command("watching", "watchlist", prefix="/!"))
+@router.message(Command("compare", prefix="/!"))
+async def compare_anilist(message: Message):
+    p = message.text.split()
+    u1_name = await get_bot_config(f"anilist_{message.from_user.id}")
+    if len(p) >= 3: u1_name, u2_name = p[1], p[2]
+    elif len(p) == 2 and u1_name: u2_name = p[1]
+    elif message.reply_to_message and u1_name:
+        u2_name = await get_bot_config(f"anilist_{message.reply_to_message.from_user.id}")
+        if not u2_name: return await message.reply("❌ That user hasn't linked their AniList yet!")
+    else:
+        return await message.reply("Usage: `/compare <user1> <user2>` or link yours with `/setanilist` and run `/compare <friend>`!")
+
+    gql = "query ($n:String){User(name:$n){name statistics{anime{count episodesWatched minutesWatched meanScore}}}}"
+    d1 = (await _anilist(gql, {"n": u1_name})).get("data", {}).get("User")
+    d2 = (await _anilist(gql, {"n": u2_name})).get("data", {}).get("User")
+    if not d1 or not d2: return await message.reply("❌ One or both AniList users not found!")
+    a1, a2 = d1["statistics"]["anime"], d2["statistics"]["anime"]
+    await message.reply(
+        f"⚔️ <b>AniList Battle: {html.escape(d1['name'])} vs {html.escape(d2['name'])}</b>\n\n"
+        f"🎬 <b>Anime:</b> <code>{a1['count']}</code> vs <code>{a2['count']}</code>\n"
+        f"📺 <b>Episodes:</b> <code>{a1['episodesWatched']}</code> vs <code>{a2['episodesWatched']}</code>\n"
+        f"⏱️ <b>Days:</b> <code>{round(a1['minutesWatched']/1440,1)}d</code> vs <code>{round(a2['minutesWatched']/1440,1)}d</code>\n"
+        f"⭐ <b>Mean Score:</b> <code>{a1['meanScore']}%</code> vs <code>{a2['meanScore']}%</code>",
+        parse_mode="HTML"
+    )
+
+
+@router.message(Command("watching", "watchlist", "nextep", prefix="/!"))
 async def watching_cmd(message: Message):
+    cmd = message.text.split()[0].lstrip("/!").lower()
     p = message.text.split()
     uname = p[1] if len(p) > 1 else await get_bot_config(f"anilist_{message.from_user.id}")
     if not uname: return await message.reply("❌ Link your account first with `/setanilist <username>`!")
     gql = """
     query ($n: String) {
       MediaListCollection(userName: $n, type: ANIME, status: CURRENT) {
-        lists { entries { progress media { title { english romaji } episodes } } }
+        lists { entries { progress media { title { english romaji } episodes nextAiringEpisode { episode timeUntilAiring } } } }
       }
     }"""
     lists = (await _anilist(gql, {"n": uname})).get("data", {}).get("MediaListCollection", {}).get("lists", [])
     entries = [e for l in lists for e in l.get("entries", [])][:12]
-    if not entries: return await message.reply(f"📺 `{uname}` is not currently watching any anime.")
+    if not entries: return await message.reply(f"📺 `{uname}` is not watching any anime right now.")
+    if cmd == "nextep":
+        lines = [f"⏳ <b>Upcoming Episodes for {html.escape(uname)}:</b>\n"]
+        for e in entries:
+            nxt = e["media"].get("nextAiringEpisode")
+            if nxt:
+                t = html.escape(e["media"]["title"].get("english") or e["media"]["title"].get("romaji"))
+                d, r = divmod(nxt["timeUntilAiring"], 86400); h = r // 3600
+                lines.append(f"• <b>{t}</b> Ep {nxt['episode']} — <code>{d}d {h}h</code>")
+        return await message.reply("\n".join(lines) if len(lines) > 1 else "📅 None of your current shows have upcoming episodes.", parse_mode="HTML")
+
     lines = [f"📺 <b>{html.escape(uname)} is Currently Watching:</b>\n"]
     for e in entries:
         t = html.escape(e["media"]["title"].get("english") or e["media"]["title"].get("romaji"))
@@ -235,13 +300,27 @@ async def watching_cmd(message: Message):
     await message.reply("\n".join(lines), parse_mode="HTML")
 
 
-# --- 4. TOP, AIRING, SCHEDULE, STUDIO, RANDOM & QUOTE ---
+# --- 4. TOP, SEASON, AIRING, SCHEDULE, STUDIO, RANDOM & QUOTE ---
 @router.message(Command("topanime", "topmanga", prefix="/!"))
 async def top_media(message: Message):
     mtype = "ANIME" if "anime" in message.text.split()[0].lower() else "MANGA"
     items = (await _anilist("query ($t: MediaType) { Page(page:1, perPage:10) { media(sort: TRENDING_DESC, type: $t) { title { romaji english } averageScore } } }", {"t": mtype})).get("data", {}).get("Page", {}).get("media", [])
-    if not items: return await message.reply("❌ Failed to fetch trending list.")
+    if not items: return await message.reply("❌ Failed to fetch list.")
     lines = [f"🔥 <b>Top 10 Trending {mtype.title()}:</b>\n"] + [f"<b>{i}.</b> {html.escape(m['title'].get('english') or m['title'].get('romaji'))} — ⭐ <code>{m.get('averageScore', '?')}%</code>" for i, m in enumerate(items, 1)]
+    await message.reply("\n".join(lines), parse_mode="HTML")
+
+
+@router.message(Command("season", prefix="/!"))
+async def season_cmd(message: Message):
+    p = message.text.split()
+    seasons = ("WINTER", "SPRING", "SUMMER", "FALL")
+    month = time.gmtime().tm_mon
+    cur_s = seasons[0 if month <= 3 else (1 if month <= 6 else (2 if month <= 9 else 3))]
+    season = p[1].upper() if len(p) > 1 and p[1].upper() in seasons else cur_s
+    year = int(p[2]) if len(p) > 2 and p[2].isdigit() else time.gmtime().tm_year
+    items = (await _anilist("query ($s:MediaSeason,$y:Int){Page(page:1,perPage:10){media(season:$s,seasonYear:$y,type:ANIME,sort:POPULARITY_DESC){title{english romaji}averageScore}}}", {"s": season, "y": year})).get("data", {}).get("Page", {}).get("media", [])
+    if not items: return await message.reply("❌ No seasonal anime found.")
+    lines = [f"🗓️ <b>{season.title()} {year} Top Anime:</b>\n"] + [f"<b>{i}.</b> {html.escape(m['title'].get('english') or m['title'].get('romaji'))} — ⭐ <code>{m.get('averageScore', '?')}%</code>" for i, m in enumerate(items, 1)]
     await message.reply("\n".join(lines), parse_mode="HTML")
 
 
@@ -249,24 +328,27 @@ async def top_media(message: Message):
 async def extra_al_cmds(message: Message):
     cmd = message.text.split()[0].lstrip("/!").lower()
     if cmd == "quote":
-        return await message.reply(f"💬 {random.choice(['\"A real girlfriend would never let you down!\" — Ruka Sarashina', '\"Throughout Heaven and Earth, I alone am the honored one.\" — Gojo', '\"Whatever you lose, you will find it again.\" — Kenshin'])}")
+        return await message.reply(f"💬 {random.choice(QUOTES)}", parse_mode=None)
     if cmd == "randomanime":
         items = (await _anilist("query { Page(page:1, perPage:40) { media(sort: POPULARITY_DESC, type: ANIME) { title { english romaji } averageScore } } }")).get("data", {}).get("Page", {}).get("media", [])
         if not items: return await message.reply("❌ Error.")
         ch = random.choice(items)
-        return await message.reply(f"🎲 <b>Ruka's Pick:</b> <code>{html.escape(ch['title'].get('english') or ch['title'].get('romaji'))}</code> (⭐ {ch.get('averageScore', '?')}%)", parse_mode="HTML")
+        t_clean = html.escape(ch["title"].get("english") or ch["title"].get("romaji"))
+        return await message.reply(f"🎲 <b>Ruka's Pick:</b> <code>{t_clean}</code> (⭐ {ch.get('averageScore', '?')}%)", parse_mode="HTML")
     if cmd == "schedule":
         now = int(time.time())
         items = (await _anilist("query ($s:Int,$e:Int){Page(page:1,perPage:10){airingSchedules(airingAt_greater:$s,airingAt_lesser:$e,sort:TIME){episode timeUntilAiring media{title{english romaji}}}}}", {"s": now, "e": now + 86400})).get("data", {}).get("Page", {}).get("airingSchedules", [])
         if not items: return await message.reply("📅 No airing schedule found.")
-        return await message.reply("📅 <b>Airing Next 24h:</b>\n" + "\n".join(f"• <b>{html.escape(i['media']['title'].get('english') or i['media']['title'].get('romaji'))}</b> (Ep {i['episode']}) — <code>{i['timeUntilAiring']//3600}h</code>" for i in items), parse_mode="HTML")
+        rows = [f"• <b>{html.escape(i['media']['title'].get('english') or i['media']['title'].get('romaji'))}</b> (Ep {i['episode']}) — <code>{i['timeUntilAiring']//3600}h</code>" for i in items]
+        return await message.reply("📅 <b>Airing Next 24h:</b>\n" + "\n".join(rows), parse_mode="HTML")
     p = message.text.split(None, 1)
     if len(p) < 2: return await message.reply(f"Provide a name for `/{cmd}`!")
     if cmd == "airing":
         m = (await _anilist("query ($s:String){Media(search:$s,type:ANIME){title{romaji english}nextAiringEpisode{episode timeUntilAiring}}}", {"s": p[1]})).get("data", {}).get("Media")
         if not m or not m.get("nextAiringEpisode"): return await message.reply("❌ No upcoming episode found.")
         s = m["nextAiringEpisode"]["timeUntilAiring"]; d, r = divmod(s, 86400); h, r = divmod(r, 3600)
-        return await message.reply(f"⏳ <b>{html.escape(m['title'].get('english') or m['title'].get('romaji'))}</b>\nEp <b>{m['nextAiringEpisode']['episode']}</b> in <code>{d}d {h}h {r//60}m</code>", parse_mode="HTML")
+        t_clean = html.escape(m["title"].get("english") or m["title"].get("romaji"))
+        return await message.reply(f"⏳ <b>{t_clean}</b>\nEp <b>{m['nextAiringEpisode']['episode']}</b> in <code>{d}d {h}h {r//60}m</code>", parse_mode="HTML")
     st = (await _anilist("query ($s:String){Studio(search:$s){name favourites siteUrl media(perPage:6,sort:POPULARITY_DESC){nodes{title{english romaji}averageScore}}}}", {"s": p[1]})).get("data", {}).get("Studio")
     if not st: return await message.reply("❌ Studio not found!")
     works = "\n".join(f"• {html.escape(n['title'].get('english') or n['title'].get('romaji'))} (⭐ {n.get('averageScore', '?')}%)" for n in st["media"]["nodes"])
