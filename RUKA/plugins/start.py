@@ -1,13 +1,18 @@
-from io import BytesIO
+import html
+import aiohttp
 from aiogram import Router, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+
 from RUKA import CONFIG
-from RUKA.utils.image_gen import generate_4k_welcome
-from RUKA.utils.db import get_chat_settings, get_bot_config, get_all_staff
+from RUKA.utils.db import get_all_staff, set_bot_config, get_rules
 
 router = Router()
+
 RUKA_PIC = "https://ganga--link--ghhzdp9sv8hk.code.run/i/s0s0y8txhk.jpg"
+UPDATES_URL = CONFIG.UPDATES_CHANNEL or "https://t.me/RukaSarashinaUpdates"
+SUPPORT_URL = "https://t.me/sup_ruka_bot"
 PHOTO_CACHE: dict[str, str] = {}
 
 
@@ -18,321 +23,343 @@ async def _is_staff(uid: int) -> bool:
 
 
 def get_pm_start_buttons(bot_username: str) -> InlineKeyboardMarkup:
-    updates_url = CONFIG.UPDATES_CHANNEL or "https://t.me/sup_ruka_bot"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Add Ruka to Your Group", url=f"https://t.me/{bot_username}?startgroup=true", style="primary")],
-        [InlineKeyboardButton(text="📢 Updates Channel", url=updates_url, style="success"),
-         InlineKeyboardButton(text="💬 Support Group", url="https://t.me/sup_ruka_bot", style="success")],
-        [InlineKeyboardButton(text="💓 About Ruka", callback_data="about_ruka", style="danger")],
+        [
+            InlineKeyboardButton(text="📢 Updates Channel", url=UPDATES_URL, style="success"),
+            InlineKeyboardButton(text="💬 Support Group", url=SUPPORT_URL, style="success"),
+        ],
+        [
+            InlineKeyboardButton(text="📚 Command Guide", callback_data="help_main_open", style="primary"),
+            InlineKeyboardButton(text="💓 About Ruka", callback_data="about_ruka", style="danger"),
+        ],
     ])
 
 
 def get_help_buttons() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔴 Moderation", callback_data="help_admin", style="danger"),
-         InlineKeyboardButton(text="🟠 Warnings & Flood", callback_data="help_warns", style="primary")],
-        [InlineKeyboardButton(text="🟡 Locks & Filters", callback_data="help_locks", style="primary"),
-         InlineKeyboardButton(text="🔵 Security & Feds", callback_data="help_feds", style="primary")],
-        [InlineKeyboardButton(text="🟣 Notes & Rules", callback_data="help_notes", style="primary"),
-         InlineKeyboardButton(text="🟢 Gems & Shop", callback_data="help_econ", style="success")],
-        [InlineKeyboardButton(text="⚔️ Duel, Boss & Combat", callback_data="help_games", style="danger"),
-         InlineKeyboardButton(text="🌸 Marriage & Family", callback_data="help_family", style="success")],
-        [InlineKeyboardButton(text="🎭 Social & Reactions", callback_data="help_social", style="primary"),
-         InlineKeyboardButton(text="🎬 Anime & Ruka AI", callback_data="help_ai", style="primary")],
-        [InlineKeyboardButton(text="⚙️ Connections & Misc", callback_data="help_misc", style="primary"),
-         InlineKeyboardButton(text="❌ Close", callback_data="help_close", style="danger")],
+        [
+            InlineKeyboardButton(text="🔴 Moderation", callback_data="help_admin", style="danger"),
+            InlineKeyboardButton(text="🟠 Warns & Flood", callback_data="help_warns", style="primary"),
+        ],
+        [
+            InlineKeyboardButton(text="🟡 Locks & Filters", callback_data="help_locks", style="primary"),
+            InlineKeyboardButton(text="🔵 Security & Feds", callback_data="help_feds", style="primary"),
+        ],
+        [
+            InlineKeyboardButton(text="🟣 Notes & Rules", callback_data="help_notes", style="primary"),
+            InlineKeyboardButton(text="🟢 Economy & Shop", callback_data="help_econ", style="success"),
+        ],
+        [
+            InlineKeyboardButton(text="⚔️ Duels & Bosses", callback_data="help_games", style="danger"),
+            InlineKeyboardButton(text="🌸 Marriage & Family", callback_data="help_family", style="success"),
+        ],
+        [
+            InlineKeyboardButton(text="🎭 Social & GIFs", callback_data="help_social", style="primary"),
+            InlineKeyboardButton(text="🎬 Anime & Media Scan", callback_data="help_anime", style="primary"),
+        ],
+        [
+            InlineKeyboardButton(text="🤖 Ruka AI & Art", callback_data="help_ai", style="primary"),
+            InlineKeyboardButton(text="⚙️ Connections & Misc", callback_data="help_misc", style="primary"),
+        ],
+        [InlineKeyboardButton(text="❌ Close Menu", callback_data="help_close", style="danger")],
     ])
 
 
-# --- /start Command ---
+# ==============================================================================
+# /start (Handles PM Welcome, Deep-Link Help, Private Rules, & AniList OAuth)
+# ==============================================================================
 @router.message(CommandStart())
 async def start_cmd(message: Message):
     user = message.from_user
-    if not user: return
+    if not user:
+        return
     me = await message.bot.get_me()
 
     if message.chat.type in ("group", "supergroup"):
         btns = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="📚 Open Help in PM", url=f"https://t.me/{me.username}?start=help", style="primary"),
-            InlineKeyboardButton(text="💬 Support", url="https://t.me/sup_ruka_bot", style="success"),
+            InlineKeyboardButton(text="💬 Support", url=SUPPORT_URL, style="success"),
         ]])
         return await message.reply(
-            f"💓 **Kon'nichiwa, {user.first_name}!**\n\n"
-            f"I'm **Ruka Sarashina**, active and protecting **{message.chat.title}**! 🌸\n"
-            f"Tap below to view my full command guide in private.",
-            reply_markup=btns, parse_mode=None
+            f"💓 <b>Kon'nichiwa, {html.escape(user.first_name)}!</b>\n\n"
+            f"I'm <b>Ruka Sarashina</b>, actively protecting <b>{html.escape(message.chat.title or 'this group')}</b>! 🌸\n"
+            f"Tap below to explore my full command guide in private.",
+            reply_markup=btns,
+            parse_mode="HTML",
         )
 
-    if len(message.text.split()) > 1 and message.text.split()[1].lower() == "help":
+    args = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else ""
+
+    if args.lower() == "help":
         return await help_cmd(message)
 
+    # Private Rules Deep-Link (/start rules_<chat_id>)
+    if args.startswith("rules_"):
+        cid_s = args.split("_", 1)[1]
+        if cid_s.lstrip("-").isdigit():
+            rules = await get_rules(int(cid_s))
+            return await message.reply(
+                f"📜 <b>Group Rules</b>\n\n{html.escape(rules)}" if rules else "📜 No rules have been set for that group yet.",
+                parse_mode="HTML",
+            )
+
+    # AniList OAuth Redirect Deep-Link (/start al_<username>)
+    if args.startswith("al_"):
+        uname = args[3:].strip()
+        verified = None
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.post(
+                    "https://graphql.anilist.co",
+                    json={"query": "query($n:String){User(name:$n){name siteUrl}}", "variables": {"n": uname}},
+                    timeout=10,
+                ) as r:
+                    if r.status == 200:
+                        verified = ((await r.json()).get("data") or {}).get("User")
+        except Exception:
+            pass
+        if verified:
+            await set_bot_config(f"anilist_{user.id}", verified["name"])
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🔗 AniList Profile", url=verified["siteUrl"], style="primary")
+            ]])
+            return await message.reply(
+                f"💓 <b>AniList Connected Automatically!</b>\n\n"
+                f"Welcome back, <b>{html.escape(user.first_name)}</b>! Your account is now synced to "
+                f"<code>{html.escape(verified['name'])}</code> 🌸\n\n"
+                f"Try <code>/myanilist</code>, <code>/watching</code>, <code>/nextep</code>, or <code>/compare</code>!",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        return await message.reply("💢 Couldn't verify that AniList link—try <code>/setanilist &lt;username&gt;</code>.", parse_mode="HTML")
+
     photo = PHOTO_CACHE.get("ruka_main", RUKA_PIC)
+    cap = (
+        f"💓 <b>Kon'nichiwa, {html.escape(user.full_name)}!</b>\n\n"
+        f"My heart races every time I meet someone new—I'm <b>Ruka Sarashina</b>, "
+        f"your all-in-one <b>Group Guardian, Anime Encyclopedia &amp; RPG Companion</b>! 🌸\n\n"
+        f"<blockquote>"
+        f"🛡️ <b>Group Defense:</b> Smart CAPTCHA, Anti-Raid Shield, Lockdown, Locks, Warns, Flood, Filters, Notes &amp; Federations\n"
+        f"⚔️ <b>RPG &amp; Economy:</b> Tactical PvP Duels, Multi-Phase Raid Bosses, 15h Gear Shop, Family Trees &amp; 4K Cards\n"
+        f"🎬 <b>Anime &amp; AI:</b> Live AniList Sync, Media Vision Scanner (<code>/search</code>), Ruka AI Chat &amp; AI Art"
+        f"</blockquote>\n\n"
+        f"📖 Tap <b>Command Guide</b> or type <code>/help</code> anytime to see everything I can do!"
+    )
     sent = await message.reply_photo(
         photo=photo,
-        caption=(
-            f"💓 **Kon'nichiwa, {user.full_name}!**\n\n"
-            f"My heart skips a beat every time I meet someone new—I'm **Ruka Sarashina**, "
-            f"your devoted guardian and anime companion for Telegram groups! 🌸\n\n"
-            f"Whether you need strict protection against spammers and raids, warm welcomes for new members, "
-            f"or turn-based duels, family trees, gems, and smart conversations—I'll give your community my all!\n\n"
-            f"📖 Use **`/help`** anytime to explore all of my commands and detailed examples."
-        ),
+        caption=cap,
         reply_markup=get_pm_start_buttons(me.username),
+        parse_mode="HTML",
     )
     if "ruka_main" not in PHOTO_CACHE and sent.photo:
         PHOTO_CACHE["ruka_main"] = sent.photo[-1].file_id
 
 
-# --- /help Command (4096-char detailed guide) ---
+# ==============================================================================
+# /help & /dev
+# ==============================================================================
 @router.message(Command("help", prefix="/!"))
 async def help_cmd(message: Message):
     await message.reply(
-        "📚 **Ruka's Complete Command Guide**\n\n"
-        "All commands work with both `/` and `!` (for example: `/ban` or `!ban`).\n"
-        "Select any category below for full explanations and usage examples:",
+        "📚 <b>Ruka's Complete Command Guide</b>\n\n"
+        "All commands support both <code>/</code> and <code>!</code> prefixes (e.g., <code>/ban</code> or <code>!ban</code>).\n"
+        "Manage connected groups from PM anytime with <code>/connect</code>!\n\n"
+        "Select a category below:",
         reply_markup=get_help_buttons(),
+        parse_mode="HTML",
     )
 
 
-# --- /dev Command (Owner / Dev / Sudo Only) ---
 @router.message(Command("dev", prefix="/!"))
 async def dev_help_cmd(message: Message):
     if not message.from_user or not await _is_staff(message.from_user.id):
-        return await message.reply("❌ You are not allowed to use this command.")
+        return await message.reply("💢 Staff only!", parse_mode="HTML")
     await message.reply(
-        "👑 **Staff Hierarchy & Developer Guide**\n\n"
-        "**1. Role Differences:**\n"
-        "• **👑 Owner:** Unlimited God-Mode access—can run SQL, Eval, Shell, spawn/airdrop Gems, promote/demote Devs & Sudos, broadcast, toggle Maintenance/ForceSub, edit Bot Name/Bio, and restart/backup.\n"
-        "• **🛠️ Dev:** Server & API diagnostics—can open `/ownerpanel`, check Render container RAM/disk (`/sysinfo`), test DB/API latency (`/testdb`, `/apihealth`), inspect groups (`/chatinfo`), and manage `/` menu (`/setbotcmds`).\n"
-        "• **⚡ Sudo:** Global moderation & stats—can `/gban`, `/ungban`, `/botban`, `/botunban`, and view `/stats`, `/dbstats`, `/toprich`.\n\n"
-        "**2. Full Staff Commands:**\n"
-        "• `/ownerpanel` — Interactive control dashboard.\n"
-        "• `/sysinfo` | `/apihealth` | `/testdb` | `/dbstats` | `/pipcheck` | `/env`\n"
-        "• `/broadcast <users|groups|all>` — Reply to any message to broadcast.\n"
-        "• `/announce <text>` — Send an official announcement to all groups.\n"
-        "• `/forcesub <@channel|off>` — Require channel join to use Ruka.\n"
-        "• `/maintenance <on|off> [reason]` — Lock bot for non-staff.\n"
-        "• `/send <chat_id> [text]` — Send text or copy replied media to any chat.\n"
-        "• `/addgems` | `/rmgems` | `/addxp` | `/giveallgems` | `/giveallxp` | `/resetuser`\n"
-        "• `/addsudo` | `/rmsudo` | `/adddev` | `/rmdev` | `/sudolist`\n"
-        "• `/gban` | `/ungban` | `/gbanlist` | `/botban` | `/botunban`\n"
-        "• `/sql <query>` | `/wipechat [id]` | `/backup` | `/eval` | `/sh` | `/restart`"
+        "👑 <b>Staff Hierarchy &amp; Developer Guide</b>\n\n"
+        "• <b>👑 Owner:</b> Full God-Mode (<code>/eval</code>, <code>/sh</code>, <code>/sql</code>, Gems/XP airdrops, Staff management, Broadcast, Maintenance, ForceSub, Restart, Backup).\n"
+        "• <b>🛠️ Dev:</b> Diagnostics &amp; Menu (<code>/ownerpanel</code>, <code>/sysinfo</code>, <code>/apihealth</code>, <code>/testdb</code>, <code>/chatinfo</code>, <code>/setbotcmds</code>).\n"
+        "• <b>⚡ Sudo:</b> Global Moderation (<code>/gban</code>, <code>/ungban</code>, <code>/botban</code>, <code>/botunban</code>, <code>/stats</code>, <code>/dbstats</code>, <code>/toprich</code>).",
+        parse_mode="HTML",
     )
 
 
-# --- Auto-Welcome New Group Members ---
-@router.message(F.new_chat_members)
-async def welcome_new_member(message: Message):
-    try:
-        s = await get_chat_settings(message.chat.id)
-        if not s.get("welcome", True) or s.get("antiraid", False): return
-    except Exception: pass
-
-    custom_txt = await get_bot_config(f"welcome_{message.chat.id}")
-    for user in message.new_chat_members:
-        if user.is_bot: continue
-        pfp_bytes = None
-        try:
-            photos = await message.bot.get_user_profile_photos(user.id, limit=1)
-            if photos.total_count > 0:
-                file = await message.bot.get_file(photos.photos[0][-1].file_id)
-                pfp_bytes = BytesIO(); await message.bot.download_file(file.file_path, pfp_bytes); pfp_bytes.seek(0)
-        except Exception: pass
-
-        img = generate_4k_welcome(user.first_name, message.chat.title or "Group", pfp_bytes)
-        photo_file = BufferedInputFile(img.getvalue(), filename="welcome.jpg")
-        buttons = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📜 Group Rules", callback_data="rules_btn", style="primary"),
-            InlineKeyboardButton(text="💬 Support", url="https://t.me/sup_ruka_bot", style="success"),
-        ]])
-        cap = (custom_txt.replace("{mention}", user.full_name).replace("{name}", user.first_name).replace("{chat}", message.chat.title or "Group")) if custom_txt else (
-            f"🌸 Welcome to {message.chat.title}, {user.full_name}!\n\nWe're so happy to have you here! Check the rules and enjoy your stay. 💓"
-        )
-        await message.reply_photo(photo=photo_file, caption=cap, reply_markup=buttons, parse_mode=None)
-
-
-# --- Help & About Callbacks ---
+# ==============================================================================
+# HELP & ABOUT CALLBACKS
+# ==============================================================================
 @router.callback_query(F.data.startswith(("help_", "about_ruka", "rules_btn")))
 async def help_callbacks(query: CallbackQuery):
     data = query.data
-    back_btn = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back to Menu", callback_data="help_main", style="primary")]])
+    back_btn = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔙 Back to Menu", callback_data="help_main", style="primary"),
+        InlineKeyboardButton(text="❌ Close", callback_data="help_close", style="danger"),
+    ]])
 
     if data == "about_ruka":
-        return await query.answer("💓 Ruka Sarashina\nYour anime guardian & group companion.\n\n👨‍💻 Creator: @Nocis_creed\n🛠️ Co-Creator: @dont_try_to_copy_mee", show_alert=True)
+        me = await query.bot.get_me()
+        txt = (
+            f"💓 <b>About {html.escape(me.first_name)}</b>\n\n"
+            f"• <b>Engine:</b> Python + Aiogram 3 + PostgreSQL + Pillow 4K Art\n"
+            f"• <b>Creator:</b> <a href='https://t.me/Nocis_creed'>Keny</a>\n"
+            f"• <b>Co-Creator:</b> <a href='https://t.me/dont_try_to_copy_mee'>Raven</a>\n"
+            f"• <b>Updates:</b> <a href='{UPDATES_URL}'>Ruka Updates</a>\n"
+            f"• <b>Support:</b> <a href='{SUPPORT_URL}'>Support Group</a>\n\n"
+            f"<i>Built to surpass standard moderation &amp; anime bots with speed, style, and personality~</i> 🌸"
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📢 Updates", url=UPDATES_URL, style="success"),
+                InlineKeyboardButton(text="💬 Support", url=SUPPORT_URL, style="primary"),
+            ],
+            [InlineKeyboardButton(text="❌ Close", callback_data="help_close", style="danger")],
+        ])
+        await query.message.reply(txt, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+        return await query.answer()
+
     if data == "rules_btn":
-        return await query.answer("📜 Be respectful, avoid spam, and listen to the group admins!", show_alert=True)
+        rules = await get_rules(query.message.chat.id)
+        if rules:
+            await query.answer(rules[:195], show_alert=True)
+        else:
+            await query.answer("📜 Be respectful, avoid spam, and listen to the group admins!", show_alert=True)
+        return
+
     if data == "help_close":
-        return await query.message.delete()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return await query.answer()
+
+    if data == "help_main_open":
+        await query.message.reply(
+            "📚 <b>Ruka's Complete Command Guide</b>\n\nSelect a category below:",
+            reply_markup=get_help_buttons(),
+            parse_mode="HTML",
+        )
+        return await query.answer()
+
     if data == "help_main":
-        await query.message.edit_text("📚 **Ruka's Complete Command Guide**\n\nAll commands work with both `/` and `!`.\nSelect a category below:", reply_markup=get_help_buttons())
+        try:
+            await query.message.edit_text(
+                "📚 <b>Ruka's Complete Command Guide</b>\n\nAll commands support <code>/</code> and <code>!</code>.\nSelect a category below:",
+                reply_markup=get_help_buttons(),
+                parse_mode="HTML",
+            )
+        except TelegramBadRequest:
+            pass
         return await query.answer()
 
     pages = {
         "help_admin": (
-            "🔴 **Moderation Commands** *(Group Admins Only)*\n\n"
-            "• `/adminpanel` — Opens an interactive button menu for quick admin actions.\n\n"
-            "**Bans & Kicks:**\n"
-            "• `/ban` — Permanently ban a user (reply to their message or pass their User ID).\n"
-            "• `/unban` — Unban a previously banned user.\n"
-            "• `/tban <time>` — Temporarily ban a user. Examples: `/tban 30m`, `/tban 2h`, `/tban 3d`.\n"
-            "• `/dban` — Reply to a spam message to delete it AND ban the sender.\n"
-            "• `/sban` — Silently ban a user and delete your command message.\n"
-            "• `/kick` | `/dkick` | `/skick` — Remove a user (they can rejoin via invite link).\n"
-            "• `/kickme` — Any member can use this to kick themselves from the group.\n\n"
-            "**Mutes & Cleaning:**\n"
-            "• `/mute` | `/unmute` — Stop or allow a user to send messages.\n"
-            "• `/tmute <time>` — Temporarily mute a user (e.g. `/tmute 1h`).\n"
-            "• `/dmute` | `/smute` — Delete replied message & mute, or silent mute.\n"
-            "• `/purge` | `/spurge` — Reply to an older message to delete everything from that message down to yours.\n"
-            "• `/del` — Delete the replied message.\n\n"
-            "**Pins, Admins & Group Settings:**\n"
-            "• `/pin` | `/unpin` | `/unpinall` — Pin or unpin messages.\n"
-            "• `/promote` | `/fullpromote` | `/demote` — Promote/demote admins.\n"
-            "• `/settitle <title>` — Set a custom admin badge (max 16 chars).\n"
-            "• `/slowmode <seconds>` — Set slowmode delay (`0` to turn off).\n"
-            "• `/invitelink` | `/revokeinvite` | `/setgtitle` | `/setgdesc` | `/delgpic` | `/admins`"
+            "🔴 <b>Moderation Commands</b> <i>(Admins • Works via /connect)</i>\n\n"
+            "• <code>/adminpanel</code> — Control panel + Group Health audit\n"
+            "• <code>/lockdown [on|off]</code> — Freeze/restore group chat instantly\n"
+            "• <code>/ban</code> | <code>/dban</code> | <code>/sban</code> | <code>/unban</code> — Reply, <code>@user</code>, or ID + reason\n"
+            "• <code>/tban &lt;time&gt; [reason]</code> — Temp ban (e.g. <code>30m</code>, <code>2h</code>, <code>3d</code>)\n"
+            "• <code>/kick</code> | <code>/dkick</code> | <code>/skick</code> | <code>/kickme</code>\n"
+            "• <code>/mute</code> | <code>/dmute</code> | <code>/smute</code> | <code>/tmute &lt;time&gt;</code> | <code>/unmute</code>\n"
+            "• <code>/purge</code> | <code>/spurge</code> | <code>/del</code> — Multi-batch fast purge\n"
+            "• <code>/pin [loud]</code> | <code>/unpin</code> | <code>/unpinall</code>\n"
+            "• <code>/promote</code> | <code>/fullpromote</code> | <code>/demote</code> | <code>/settitle &lt;title&gt;</code>\n"
+            "• <code>/slowmode &lt;0|10s|1m&gt;</code> | <code>/invitelink</code> | <code>/revokeinvite</code>\n"
+            "• <code>/setgtitle</code> | <code>/setgdesc</code> | <code>/delgpic</code> | <code>/admins</code> | <code>/bots</code>"
         ),
         "help_warns": (
-            "🟠 **Warnings & Anti-Flood** *(Group Admins Only)*\n\n"
-            "**Warning System:**\n"
-            "• `/warn <reason>` — Reply to a member to give them 1 warning.\n"
-            "• `/dwarn <reason>` — Delete their message AND warn them.\n"
-            "• `/swarn <reason>` — Silently warn them and delete your command.\n"
-            "• `/rmwarn` (`/unwarn`) — Remove 1 warning from the replied user.\n"
-            "• `/resetwarn` — Reset a user's warnings back to 0.\n"
-            "• `/warns` — Check how many warnings a user currently has.\n"
-            "• `/warnlimit <num>` — Set max warnings before punishment (default: `3`).\n"
-            "• `/warnmode <ban|mute|kick>` — Choose what happens when a user hits the warn limit.\n\n"
-            "**Anti-Flood:**\n"
-            "• `/setflood <num|off>` — Auto-punish anyone sending more than `<num>` messages in 4 seconds (e.g. `/setflood 5` or `/setflood off`).\n"
-            "• `/floodmode <ban|mute|kick>` — Choose punishment for flooders.\n"
-            "• `/flood` — View current anti-flood settings."
+            "🟠 <b>Warnings &amp; Anti-Flood</b>\n\n"
+            "• <code>/warn [reason]</code> | <code>/dwarn</code> | <code>/swarn</code> — Supports <code>@user</code> &amp; reasons\n"
+            "• <code>/rmwarn</code> | <code>/resetwarn</code> | <code>/warns</code> — View reasons &amp; undo with 1 tap\n"
+            "• <code>/warnlimit &lt;num&gt;</code> | <code>/warnmode &lt;ban|mute|kick|tban|tmute&gt;</code> | <code>/setwarntime &lt;dur|off&gt;</code>\n"
+            "• <code>/setflood &lt;num|off&gt;</code> | <code>/setfloodtimer &lt;msgs&gt; &lt;secs&gt;</code>\n"
+            "• <code>/floodmode &lt;ban|mute|kick|tmute|tban&gt;</code> | <code>/clearflood on|off</code> | <code>/flood</code>"
         ),
         "help_locks": (
-            "🟡 **Locks, Blocklists & Auto-Filters** *(Group Admins Only)*\n\n"
-            "**Content Locks:**\n"
-            "• `/lock <type>` | `/unlock <type>` — Automatically delete specific message types from non-admins.\n"
-            "• `/locks` — List currently active locks in this chat.\n"
-            "• `/locktypes` — View all 18 lockable types: `links`, `url`, `invitelink`, `botlink`, `stickers`, `gif`, `photo`, `video`, `voice`, `document`, `forwards`, `media`, `spoiler`, `email`, `phone`, `cjk`, `cyrillic`, `all`.\n"
-            "• `/nightmode on|off` — Quickly lock `media`, `stickers`, `gif`, and `links` at night.\n\n"
-            "**Word Blocklists:**\n"
-            "• `/addblocklist <word>` — Block a word or phrase (supports `*` wildcards, e.g. `free*nitro`).\n"
-            "• `/rmblocklist <word>` — Remove a word from the blocklist.\n"
-            "• `/blocklist` — View all blocklisted words.\n"
-            "• `/blocklistmode <del|ban|mute|kick>` — Choose punishment for blocked words.\n\n"
-            "**Auto-Filters:**\n"
-            "• `/filter <word> <reply>` — Ruka automatically replies whenever someone says `<word>`.\n"
-            "• `/stop <word>` | `/stopall` | `/filters` — Manage or list group filters."
+            "🟡 <b>Locks, Allowlist, Blocklists &amp; Filters</b>\n\n"
+            "• <code>/lock &lt;type&gt;</code> | <code>/unlock &lt;type&gt;</code> | <code>/locks</code> | <code>/locktypes</code>\n"
+            "• <code>/allowlist &lt;domain/@channel&gt;</code> | <code>/rmallowlist</code> — Bypass link locks\n"
+            "• <code>/lockwarns on|off</code> | <code>/nightmode on|off</code> | <code>/antichannel on|off</code>\n"
+            "• <code>/addblocklist &lt;word&gt;</code> | <code>/rmblocklist</code> | <code>/blocklist</code> | <code>/blocklistmode</code>\n"
+            "• <code>/filter &lt;trigger&gt; &lt;reply&gt;</code> (supports media &amp; quotes) | <code>/stop</code> | <code>/stopall</code> | <code>/filters</code>"
         ),
         "help_feds": (
-            "🔵 **Security, Topics, Approvals & Federations**\n\n"
-            "**Security & Welcomes:**\n"
-            "• `/settings` — Interactive panel to toggle CAPTCHA, Anti-Raid, Anti-Link, Night Mode, Clean Service, Clean Commands & Welcome.\n"
-            "• `/setwelcome <text>` — Set a custom welcome message (supports `{mention}`, `{name}`, `{chat}`).\n"
-            "• `/resetwelcome` — Reset welcome message to default.\n"
-            "• `/captcha` | `/captchamode <button|math>` — Require new members to verify within 2 minutes or be kicked.\n"
-            "• `/antiraid` | `/cleanservice` | `/cleancommand` | `/autoapprove` (auto-accept join requests).\n\n"
-            "**Forum Topics:**\n"
-            "• `/newtopic <name>` | `/closetopic` | `/reopentopic` — Manage Forum Topics.\n\n"
-            "**Approvals, Reports & Logs:**\n"
-            "• `/approve` | `/unapprove` | `/approval` | `/approved` | `/unapproveall` — Approved members bypass locks, blocklists & antiflood.\n"
-            "• `/report` or `@admin` — Reply to a rule-breaker to alert admins with Ban/Mute/Delete buttons (`/reports on|off`).\n"
-            "• `/setlog <channel_id>` | `/unsetlog` | `/logchannel` — Send admin action logs to a channel.\n\n"
-            "**Federations (Cross-Group Bans):**\n"
-            "• `/newfed <name>` | `/joinfed <fed_id>` | `/leavefed` | `/fban` | `/funban`"
+            "🔵 <b>Security, CAPTCHA, Topics &amp; Federations</b>\n\n"
+            "• <code>/settings</code> — Multi-tab interactive dashboard\n"
+            "• <code>/welcome on|off</code> | <code>/setwelcome</code> | <code>/resetwelcome</code> | <code>/cleanwelcome on|off</code>\n"
+            "• <code>/goodbye on|off</code> | <code>/setgoodbye</code> | <code>/resetgoodbye</code> | <code>/testwelcome</code>\n"
+            "• <code>/captcha</code> | <code>/captchamode &lt;button|math&gt;</code> | <code>/captchatime &lt;sec&gt;</code> | <code>/antiraid</code> | <code>/autoraid &lt;n|off&gt;</code>\n"
+            "• <code>/cleanservice</code> | <code>/cleancommand</code> | <code>/autoapprove</code> | <code>/newtopic</code> | <code>/closetopic</code> | <code>/reopentopic</code>\n"
+            "• <code>/approve</code> | <code>/unapprove</code> | <code>/approved</code> | <code>/unapproveall</code>\n"
+            "• <code>/report</code> or <code>@admin</code> (<code>/reports on|off</code>) | <code>/setlog &lt;id&gt;</code> | <code>/unsetlog</code> | <code>/logchannel</code>\n"
+            "• <b>Feds:</b> <code>/newfed</code> | <code>/delfed</code> | <code>/joinfed</code> | <code>/leavefed</code> | <code>/fedinfo</code> | <code>/fpromote</code> | <code>/fdemote</code> | <code>/fban</code> | <code>/funban</code> | <code>/fbanlist</code>"
         ),
         "help_notes": (
-            "🟣 **Rules, Notes & Command Disabling**\n\n"
-            "**Group Rules:**\n"
-            "• `/setrules <text>` — Set the official rules for your group.\n"
-            "• `/rules` — Display the group's rules.\n"
-            "• `/resetrules` — Clear the saved rules.\n\n"
-            "**Reusable Notes:**\n"
-            "• `/save <name> <text>` — Save a note (e.g. `/save discord Join our server!`).\n"
-            "• `/get <name>` — Retrieve a saved note.\n"
-            "• `/notes` — List all saved notes in the chat.\n"
-            "• `/clear <name>` — Delete a note.\n\n"
-            "**Command Disabling:**\n"
-            "• `/disable <cmd>` — Stop non-admins from using a command (e.g. `/disable dice`).\n"
-            "• `/enable <cmd>` | `/disabled` — Re-enable or list disabled commands."
+            "🟣 <b>Rules, Media Notes &amp; Disabling</b>\n\n"
+            "• <code>/setrules &lt;text&gt;</code> | <code>/rules</code> | <code>/resetrules</code> | <code>/privaterules on|off</code>\n"
+            "• <code>/save &lt;name&gt; [text]</code> (reply to media too!) | <code>/get &lt;name&gt;</code> or <code>#name</code>\n"
+            "• <code>/notes</code> | <code>/clear &lt;name&gt;</code> | <code>/clearall</code>\n"
+            "• <i>Supports <code>[Button](buttonurl://https://...)</code> and <code>:same</code>!</i>\n"
+            "• <code>/disable &lt;cmd&gt;</code> | <code>/enable &lt;cmd&gt;</code> | <code>/disabled</code> | <code>/disabledel on|off</code>"
         ),
         "help_econ": (
-            "🟢 **Gems Economy, Rank & 15h Gear Shop**\n\n"
-            "**Profile & Ranking:**\n"
-            "• `/info` (`/mybio`, `/profile`) — View your complete **Ruka Trainer & Social Card** (Rank, XP, Gems, Rep, Duel W/L, Gender, Bio, Partner, Family & Gear).\n"
-            "• `/rank` (`/level`) — Check your XP progress bar and current rank.\n"
-            "• `/leaderboard` (`/lb`) — View Top XP, Richest Gems, Top Rep & Top Duelists.\n\n"
-            "**Gems & 15-Hour Shop:**\n"
-            "• `/daily` — Claim `200–350 💎 Gems` + `25 XP` once every 24 hours.\n"
-            "• `/bal` — Check your or a replied user's Gems, XP & Rep.\n"
-            "• `/gift <amount>` (or `/gift gems 500`) — Send Gems to someone by reply (5% tax, or **0% tax** for your Spouse/Family!).\n"
-            "• `/shop` — Browse Ruka's **15-hour rotating Gear Shop** (Katana, Demon Blade, Heavy Armor, Stealth Cloak, Smoke Bomb, Revive Potion, Gold Ring, Energy Drink).\n"
-            "• `/inv` (`/inventory`) — View all items and gear you own."
+            "🟢 <b>Gems Economy, ELITE Card &amp; 15h Shop</b>\n\n"
+            "• <code>/info</code> (<code>/profile</code>) — Your 4K Trainer &amp; Social Dossier\n"
+            "• <code>/rank</code> (<code>/level</code>) — Rank stars, Combat Power &amp; XP bar\n"
+            "• <code>/leaderboard</code> (<code>/lb</code>) — Top XP, Gems, Rep &amp; Duel Wins\n"
+            "• <code>/daily</code> — Daily Gems + Streak Bonus + Gold Ring bonus\n"
+            "• <code>/bal</code> | <code>/gift &lt;amt&gt;</code> (0% tax for Spouse/Family!)\n"
+            "• <code>/shop</code> — 2-Tab Gear &amp; 15h Flash Deals (-20% OFF)\n"
+            "• <code>/inv</code> | <code>/use &lt;energy|lucky|xp&gt;</code>"
         ),
         "help_games": (
-            "⚔️ **Turn-Based Duel, Boss Raids & Combat**\n\n"
-            "• `/duel [bet_gems]` — Challenge a friend in a group! Accept/Decline buttons lead into **turn-based combat** (Strike, Special, Guard) boosted by your Katana, Demon Blade & Armor.\n"
-            "• `/boss` — Spawn an Anime Raid Boss (Madara, Gojo, Sukuna, Titan) with **real Domain & Shield abilities**! Attack together to win Final Blow & MVP Gem rewards.\n\n"
-            "**Stealing & Eliminations (With Anime GIFs!):**\n"
-            "• `/rob` — Reply to steal Gems! Boosted by **Stealth Cloak**, blocked by **Heavy Armor**, and **Smoke Bomb** saves you from fines.\n"
-            "• `/kill` — Reply to attack & loot `15%` of their Gems! Boosted by **Katana/Demon Blade**, countered by **Revive Potion**—and triggers **Heir Inheritance**!\n\n"
-            "**Casino & Mini-Games:**\n"
-            "• `/bet <amount> <h|t>` — Flip a coin on Heads or Tails to double your Gems (e.g. `/bet 500 h`).\n"
-            "• `/slot <amount>` — Spin the slot machine for up to **4x Jackpot**!\n"
-            "• `/rps` | `/trivia` | `/guess` | `/dart` | `/basket` | `/bowl`"
+            "⚔️ <b>Tactical Duels, Raid Bosses &amp; Casino</b>\n\n"
+            "• <code>/duel [bet]</code> — Turn-based PvP (Strike, Ultimate, Guard, Items, Timeout)\n"
+            "• <code>/boss</code> — Multi-phase Raid Bosses with Party Combo &amp; Rare Drops\n"
+            "• <code>/rob</code> | <code>/kill</code> — Gear-balanced heists &amp; eliminations (Family-safe)\n"
+            "• <code>/bet &lt;amt|half|all&gt; [h|t]</code> | <code>/slot &lt;amt|half|all&gt;</code> (Real 🎰 Reels!)\n"
+            "• <code>/rps [bet]</code> | <code>/guess [bet]</code> | <code>/trivia</code> | <code>/dart</code> | <code>/basket</code> | <code>/bowl</code>"
         ),
         "help_family": (
-            "🌸 **Marriage, Family Lineage & Inheritance**\n\n"
-            "**Marriage & Dating:**\n"
-            "• `/marry` — Reply to propose marriage with Accept/Reject buttons.\n"
-            "• `/divorce` — End your marriage (asks for confirmation first).\n"
-            "• `/partner` | `/marriagestatus` — Check your partner and exact days/hours together.\n"
-            "• `/date` — Go on a daily romantic date with your spouse for **💎 Bonus Gems** (boosted by Gold Ring!).\n\n"
-            "**Family Tree & Inheritance:**\n"
-            "• `/adopt` | `/sibling` | `/makemom` | `/makedad` | `/cousin` | `/pet` — Reply to build your family with consent buttons.\n"
-            "• `/disown` — Reply to remove someone from your family.\n"
-            "• `/runaway` — Leave your current family.\n"
-            "• `/familyinfo` — Text overview of your family.\n"
-            "• `/tree` — Generate a **Visual Family Tree** with everyone's profile pictures!\n"
-            "• `/setheir` — Reply to your Spouse or Family Member to make them your **Heir** (receives legacy Gems if you get `/kill`ed)."
+            "🌸 <b>Marriage, Interactive Dates &amp; Family Tree</b>\n\n"
+            "• <code>/marry</code> | <code>/divorce</code> | <code>/partner</code> | <code>/marriagestatus</code>\n"
+            "• <code>/date</code> — Interactive 4-location romantic date for couple Gems\n"
+            "• <code>/adopt</code> | <code>/sibling</code> | <code>/makemom</code> | <code>/makedad</code> | <code>/cousin</code> | <code>/pet</code>\n"
+            "• <code>/disown</code> | <code>/runaway</code> | <code>/familyinfo</code> | <code>/tree</code> (Visual Lineage)\n"
+            "• <code>/setheir</code> | <code>/heir</code> — Set who inherits Gems if you get <code>/kill</code>ed"
         ),
         "help_social": (
-            "🎭 **Reputation, Identity & Anime GIF Reactions**\n\n"
-            "**Reputation & Profile:**\n"
-            "• `/rep` — Reply to someone helpful to give them `+1 Rep` (1-hour cooldown).\n"
-            "• `/toprep` — View the most respected members.\n"
-            "• `/gender <male|female>` — Set your gender on your Trainer Card.\n"
-            "• `/bio <text>` — Set your custom profile bio (view with `/info`).\n"
-            "• `/lovecalc` | `/simprate` | `/iq` | `/waifurate` | `/luck` | `/power` | `/love <n1> <n2>`\n\n"
-            "**Anime GIF Reactions** *(Reply to someone or send solo)*:\n"
-            "`/hug`, `/kiss`, `/slap`, `/pat`, `/cuddle`, `/poke`, `/wink`, `/cringe`, `/bonk`, `/blush`, `/dance`, `/yeet`, `/bite`, `/cry`, `/smile`, `/wave`, `/highfive`, `/handhold`, `/tickle`, `/happy`, `/smug`, `/glare`, `/sleep`"
+            "🎭 <b>Reputation, Meters &amp; 23 Anime GIF Reactions</b>\n\n"
+            "• <code>/rep</code> | <code>/toprep</code> | <code>/gender</code> | <code>/bio</code> | <code>/lovecalc</code>\n"
+            "• <code>/simprate</code> | <code>/iq</code> | <code>/waifurate</code> | <code>/luck</code> | <code>/power</code> | <code>/love</code> | <code>/ship</code>\n"
+            "• <b>GIFs (with Return Buttons!):</b> <code>/hug</code>, <code>/kiss</code>, <code>/slap</code>, <code>/pat</code>, <code>/cuddle</code>, <code>/poke</code>, <code>/wink</code>, <code>/cringe</code>, <code>/bonk</code>, <code>/blush</code>, <code>/dance</code>, <code>/yeet</code>, <code>/bite</code>, <code>/cry</code>, <code>/smile</code>, <code>/wave</code>, <code>/highfive</code>, <code>/handhold</code>, <code>/tickle</code>, <code>/happy</code>, <code>/smug</code>, <code>/glare</code>, <code>/sleep</code>"
+        ),
+        "help_anime": (
+            "🎬 <b>AniList Encyclopedia &amp; Visual Scanner</b>\n\n"
+            "• <code>/search [question]</code> — Reply to any photo, sticker, GIF, or video to identify characters, text &amp; anime episodes!\n"
+            "• <code>/anime &lt;name&gt;</code> | <code>/manga &lt;name&gt;</code> — Interactive cards (Trailer, Synopsis, Cast, Similar, Prequel/Sequel)\n"
+            "• <code>/character &lt;name&gt;</code> | <code>/staff &lt;name&gt;</code> | <code>/studio &lt;name&gt;</code>\n"
+            "• <code>/setanilist</code> (Auto-Redirect!) | <code>/myanilist</code> | <code>/compare</code> | <code>/watching</code> | <code>/nextep</code>\n"
+            "• <code>/topanime</code> | <code>/topmanga</code> | <code>/season</code> | <code>/airing</code> | <code>/schedule</code> | <code>/randomanime</code> | <code>/quote</code>"
         ),
         "help_ai": (
-            "🎬 **Anime Encyclopedia & Ruka AI**\n\n"
-            "**Neuro-Linked Ruka AI:**\n"
-            "• `/ruka <msg>` (`/ai`, `/ask`) — Talk with Ruka (or just mention `Ruka` or reply to her messages/images in a group!).\n"
-            "• `/imagine <prompt>` — Generate custom AI anime artwork.\n"
-            "• `/roast` | `/compliment` — Context-aware roasts & compliments based on recent chat.\n"
-            "• `/emojify` | `/summarize` | `/translate <lang>` | `/animeidea` | `/clearai`\n\n"
-            "**AniList Encyclopedia:**\n"
-            "• `/anime <name>` | `/manga <name>` — Search anime/manga with cover cards, scores & episode counts.\n"
-            "• `/character <name>` (`/char`) — Detailed character profile & shows.\n"
-            "• `/studio <name>` — Search an anime studio (e.g. `/studio MAPPA`).\n"
-            "• `/topanime` | `/topmanga` | `/airing <name>` | `/schedule` | `/randomanime` | `/quote`"
+            "🤖 <b>Neuro-Linked Ruka AI &amp; Utilities</b>\n\n"
+            "• <code>/ruka &lt;msg&gt;</code> (<code>/ai</code>, <code>/ask</code>) — Chat with Ruka\n"
+            "• <code>/ai off</code> | <code>/ai on</code> | <code>/ai status</code> — Toggle auto-replies in DM or group\n"
+            "• <code>/imagine &lt;prompt&gt;</code> — Generate custom AI artwork\n"
+            "• <code>/roast</code> | <code>/compliment</code> | <code>/emojify</code> | <code>/summarize</code> | <code>/translate &lt;lang&gt;</code> | <code>/animeidea</code> | <code>/clearai</code>"
         ),
         "help_misc": (
-            "⚙️ **Connections, Polls & Text Utilities**\n\n"
-            "**Connections & Group Info:**\n"
-            "• `/connect <chat_id>` | `/disconnect` | `/reconnect` | `/connection` — Link a group to manage it from PM.\n"
-            "• `/groupstats` | `/id` | `/ping` | `/afk <reason>` | `/privacy`\n\n"
-            "**Polls, Text Stylers & Fun APIs:**\n"
-            "• `/poll Question | Option 1 | Option 2` — Create a native group poll.\n"
-            "• `/choose A | B | C` | `/decide` | `/toss` | `/hugall` | `/insult`\n"
-            "• `/spoiler <text>` | `/mock` | `/reverse` | `/vapor` | `/clap` | `/morse` | `/tiny` | `/count`\n"
-            "• `/define <word>` | `/fact` | `/joke` | `/cat` | `/dog`"
+            "⚙️ <b>Connections, Stylers &amp; Fun Tools</b>\n\n"
+            "• <code>/connect</code> | <code>/disconnect</code> | <code>/reconnect</code> | <code>/connection</code> — Manage groups from PM\n"
+            "• <code>/groupstats</code> | <code>/info</code> | <code>/id</code> | <code>/ping</code> | <code>/afk [reason]</code> | <code>/privacy</code>\n"
+            "• <code>/poll Question | A | B</code> | <code>/choose A | B</code> | <code>/decide</code> | <code>/toss</code> | <code>/hugall</code> | <code>/insult</code>\n"
+            "• <code>/spoiler</code> (text or media!) | <code>/mock</code> | <code>/reverse</code> | <code>/vapor</code> | <code>/clap</code> | <code>/morse</code> | <code>/tiny</code> | <code>/count</code>\n"
+            "• <code>/define &lt;word&gt;</code> | <code>/fact</code> | <code>/joke</code> | <code>/cat</code> | <code>/dog</code>"
         ),
     }
 
     if data in pages:
-        await query.message.edit_text(pages[data], reply_markup=back_btn)
+        try:
+            await query.message.edit_text(pages[data], reply_markup=back_btn, parse_mode="HTML", disable_web_page_preview=True)
+        except TelegramBadRequest:
+            pass
     await query.answer()
