@@ -3,13 +3,21 @@ import html
 import time
 import asyncio
 import traceback
+from collections import OrderedDict
 
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
-from aiogram.types import Message, CallbackQuery, ErrorEvent, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    ErrorEvent,
+    BotCommand,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
 
 from RUKA import LOGGER, CONFIG
 from RUKA.utils.db import (
@@ -24,7 +32,23 @@ from RUKA.utils.db import (
 )
 from RUKA.utils.perms import is_user_admin
 
-_SEEN_USERS: dict[tuple[int, str], float] = {}
+
+class _BoundedMap(OrderedDict):
+    def __init__(self, cap: int):
+        super().__init__()
+        self.cap = cap
+
+    def __setitem__(self, k, v):
+        if k in self:
+            self.move_to_end(k)
+        super().__setitem__(k, v)
+        if len(self) > self.cap:
+            self.popitem(last=False)
+
+
+_SEEN_USERS = _BoundedMap(2000)
+_CMD_RATE = _BoundedMap(1000)   # uid -> list[timestamps]
+_ERR_DEDUP = _BoundedMap(100)   # err_hash -> last_sent_ts
 _BOT_USERNAME = "RuukaChan_bot"
 
 
@@ -37,7 +61,7 @@ def _anilist_callback_html(bot_username: str) -> str:
 <style>
   body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
        background:radial-gradient(circle at top,#2a1640,#0c0e1d);color:#fff;font-family:system-ui,sans-serif;text-align:center;padding:24px}}
-  .card{{max-width:420px;background:rgba(20,24,48,.9);border:2px solid #ff4fa3;border-radius:20px;padding:28px;box-shadow:0 0 35px rgba(255,79,163,.35)}}
+  .card{{max-width:420px;background:rgba(20,24,48,.92);border:2px solid #ff4fa3;border-radius:20px;padding:28px;box-shadow:0 0 35px rgba(255,79,163,.35)}}
   h2{{margin:0 0 10px;color:#ff9fd0}} p{{color:#cbd6f5;font-size:15px}}
   .btn{{display:inline-block;margin-top:16px;padding:12px 24px;border-radius:12px;background:#ff4fa3;color:#fff;text-decoration:none;font-weight:700}}
 </style>
@@ -77,7 +101,7 @@ def _anilist_callback_html(bot_username: str) -> str:
 </html>"""
 
 
-async def start_web_server():
+async def start_web_server() -> web.AppRunner | None:
     app = web.Application()
 
     async def health(_request):
@@ -93,19 +117,27 @@ async def start_web_server():
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", "10000"))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    LOGGER.info(f"[WEB] Listening on 0.0.0.0:{port}")
+    try:
+        site = web.TCPSite(runner, "0.0.0.0", port)
+        await site.start()
+        LOGGER.info(f"[WEB] Listening on 0.0.0.0:{port}")
+        return runner
+    except OSError as e:
+        await runner.cleanup()
+        LOGGER.warning(f"[WEB] Port {port} already bound by core server ({e}); skipping duplicate listener.")
+        return None
 
 
 async def keep_alive():
     url = os.getenv("RENDER_EXTERNAL_URL", "https://ruka-bot-sy8s.onrender.com")
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
         while True:
             await asyncio.sleep(600)
             try:
-                async with session.get(url, timeout=10) as resp:
+                async with session.get(url) as resp:
                     LOGGER.info(f"[KEEP-ALIVE] {url} -> {resp.status}")
+            except asyncio.CancelledError:
+                break
             except Exception:
                 pass
 
@@ -124,15 +156,13 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
     if not user or user.is_bot:
         return await handler(event, data)
     uid = user.id
+    now = time.time()
 
-    # Cache @username every 30m for @username resolution
+    # 0. Cache @username every 30m for @username resolution
     if user.username:
         ck = (uid, user.username.lower())
-        now = time.time()
         if now - _SEEN_USERS.get(ck, 0) > 1800:
             _SEEN_USERS[ck] = now
-            if len(_SEEN_USERS) > 2000:
-                _SEEN_USERS.clear()
             asyncio.create_task(cache_user(user))
 
     is_msg = isinstance(event, Message)
@@ -141,12 +171,14 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
     try:
         # 1. Auto-kick GBanned users in groups
         if chat.type in ("group", "supergroup"):
-            gr = await is_gbanned(uid)
-            if gr:
+            if gr := await is_gbanned(uid):
                 try:
                     await event.bot.ban_chat_member(chat.id, uid)
                     if is_msg:
-                        await event.answer(f"🌐 <b>GBanned User Removed:</b> {html.escape(user.full_name)} (<code>{html.escape(gr)}</code>)", parse_mode="HTML")
+                        await event.answer(
+                            f"🌐 <b>GBanned User Removed:</b> {html.escape(user.full_name)} (<code>{html.escape(gr)}</code>)",
+                            parse_mode="HTML",
+                        )
                 except Exception:
                     pass
                 return
@@ -161,7 +193,14 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
             txt = (event.text or event.caption or "") if is_msg else ""
             is_cmd = txt.startswith(("/", "!"))
 
-            # 3. Maintenance check
+            # 3. Anti-spam command throttle (max 5 commands / 6s per non-staff user)
+            if is_cmd:
+                ts = [t for t in _CMD_RATE.get(uid, []) if now - t < 6] + [now]
+                _CMD_RATE[uid] = ts
+                if len(ts) > 5:
+                    return
+
+            # 4. Maintenance check
             if is_cmd or not is_msg:
                 if (await get_bot_config("maintenance", "off")) == "on":
                     rsn = html.escape(await get_bot_config("maintenance_reason", "Upgrading systems!"))
@@ -169,21 +208,20 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                         return await event.answer(f"🛠️ <b>Ruka is under maintenance:</b>\n{rsn}", parse_mode="HTML")
                     return await event.answer("🛠️ Ruka is under maintenance.", show_alert=True)
 
-                # 4. ForceSub check
-                fs = await get_bot_config("forcesub")
-                if fs:
+                # 5. ForceSub check
+                if fs := await get_bot_config("forcesub"):
                     try:
                         mem = await event.bot.get_chat_member(fs, uid)
                         if mem.status in ("left", "kicked"):
                             raise ValueError("Not joined")
                     except Exception:
                         url = f"https://t.me/{fs.lstrip('@')}" if str(fs).startswith("@") else "https://t.me/RukaSarashinaUpdates"
-                        btn = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Join Channel", url=url, style="primary")]])
+                        btn = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Join Updates Channel", url=url, style="primary")]])
                         if is_msg:
-                            return await event.answer("🔒 <b>Join our channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
+                            return await event.answer("🔒 <b>Join our updates channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
                         return await event.answer("🔒 Join our updates channel first!", show_alert=True)
 
-        # 5. Disabled commands check in groups (non-admins)
+        # 6. Disabled commands check in groups (non-admins)
         if is_msg and chat.type in ("group", "supergroup"):
             txt = event.text or ""
             if txt.startswith(("/", "!")):
@@ -203,13 +241,12 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
 
     res = await handler(event, data)
 
-    # 6. Clean commands in groups
+    # 7. Clean commands in groups
     if is_msg and chat.type in ("group", "supergroup"):
         txt = event.text or ""
         if txt.startswith(("/", "!")):
             try:
-                s = await get_chat_settings(chat.id)
-                if s.get("cleancommand"):
+                if (await get_chat_settings(chat.id)).get("cleancommand"):
                     await event.delete()
             except Exception:
                 pass
@@ -228,62 +265,107 @@ async def main():
         LOGGER.warning(f"[DB] Pre-warm skipped: {e}")
 
     bot = Bot(token=CONFIG.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    me = await bot.get_me()
-    _BOT_USERNAME = me.username or _BOT_USERNAME
+    web_runner = None
+    ka_task = None
 
-    dp = Dispatcher()
-    dp.message.outer_middleware(guard_middleware)
-    dp.callback_query.outer_middleware(guard_middleware)
+    try:
+        me = await bot.get_me()
+        _BOT_USERNAME = me.username or _BOT_USERNAME
 
-    @dp.errors()
-    async def error_telemetry(event: ErrorEvent):
-        err = "".join(traceback.format_exception(type(event.exception), event.exception, event.exception.__traceback__))[-1500:]
-        LOGGER.error(f"[ERROR] {err}")
-        if CONFIG.LOGS_CHANNEL:
-            try:
-                await bot.send_message(CONFIG.LOGS_CHANNEL, f"🚨 <b>Error Telemetry:</b>\n<pre><code>{html.escape(err)}</code></pre>", parse_mode="HTML")
-            except Exception:
-                pass
+        dp = Dispatcher()
+        dp.message.outer_middleware(guard_middleware)
+        dp.callback_query.outer_middleware(guard_middleware)
 
-    from RUKA.plugins.start import router as start_router
-    from RUKA.plugins.admin import router as admin_router
-    from RUKA.plugins.owner_sudo import router as owner_router
-    from RUKA.plugins.database import router as db_router
-    from RUKA.plugins.settings_captcha import router as settings_router
-    from RUKA.plugins.locks_misc import router as locks_router
-    from RUKA.plugins.levels_games import router as games_router
-    from RUKA.plugins.social import router as social_router
-    from RUKA.plugins.fun_anime import router as fun_router
-    from RUKA.plugins.extra_fun import router as extra_router
-    from RUKA.plugins.ai_ruka import router as ai_router
+        @dp.errors()
+        async def error_telemetry(event: ErrorEvent):
+            err = "".join(traceback.format_exception(type(event.exception), event.exception, event.exception.__traceback__))[-1400:]
+            LOGGER.error(f"[ERROR] {err}")
+            ehash = hash(err[-300:])
+            now = time.time()
+            if now - _ERR_DEDUP.get(ehash, 0) < 60:
+                return
+            _ERR_DEDUP[ehash] = now
+            if CONFIG.LOGS_CHANNEL:
+                try:
+                    await bot.send_message(
+                        CONFIG.LOGS_CHANNEL,
+                        f"🚨 <b>Error Telemetry:</b>\n<pre><code>{html.escape(err)}</code></pre>",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
 
-    for r in (start_router, admin_router, owner_router, db_router, settings_router, locks_router, games_router, social_router, fun_router, extra_router, ai_router):
-        dp.include_router(r)
+        from RUKA.plugins.start import router as start_router
+        from RUKA.plugins.admin import router as admin_router
+        from RUKA.plugins.owner_sudo import router as owner_router
+        from RUKA.plugins.database import router as db_router
+        from RUKA.plugins.settings_captcha import router as settings_router
+        from RUKA.plugins.locks_misc import router as locks_router
+        from RUKA.plugins.levels_games import router as games_router
+        from RUKA.plugins.social import router as social_router
+        from RUKA.plugins.fun_anime import router as fun_router
+        from RUKA.plugins.extra_fun import router as extra_router
+        from RUKA.plugins.ai_ruka import router as ai_router
 
-    await start_web_server()
-    asyncio.create_task(keep_alive())
-    LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - Global HTML + Guard + Web Active!)")
+        for r in (
+            start_router, admin_router, owner_router, db_router,
+            settings_router, locks_router, games_router, social_router,
+            fun_router, extra_router, ai_router,
+        ):
+            dp.include_router(r)
 
-    for cid in {CONFIG.LOGS_CHANNEL, CONFIG.SUPPORT_CHAT_ID}:
-        if cid:
-            try:
-                await bot.send_message(
-                    cid,
-                    f"💓 <b>Ruka Sarashina is Online!</b>\n"
-                    f"• <b>Database:</b> <code>{html.escape(str(db_status))}</code>\n"
-                    f"• <b>Web &amp; OAuth:</b> <code>Active ⚡</code>",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
+        web_runner = await start_web_server()
+        ka_task = asyncio.create_task(keep_alive())
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    while True:
         try:
-            await dp.start_polling(bot, polling_timeout=30)
-        except Exception as e:
-            LOGGER.warning(f"[POLLING] Reconnecting: {e}")
-            await asyncio.sleep(3)
+            await bot.set_my_commands([
+                BotCommand(command="start", description="Start Ruka"),
+                BotCommand(command="help", description="Command Guide"),
+                BotCommand(command="ruka", description="Chat with Ruka AI"),
+                BotCommand(command="imagine", description="Generate AI Art"),
+                BotCommand(command="anime", description="Search Anime"),
+                BotCommand(command="search", description="Scan Media / Anime"),
+                BotCommand(command="shop", description="15h Gear Shop"),
+                BotCommand(command="duel", description="PvP Duel"),
+                BotCommand(command="boss", description="Spawn Raid Boss"),
+                BotCommand(command="info", description="Trainer Card"),
+                BotCommand(command="settings", description="Group Settings"),
+            ])
+        except Exception:
+            pass
+
+        LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - Global HTML + Guard Active!)")
+
+        for cid in {CONFIG.LOGS_CHANNEL, CONFIG.SUPPORT_CHAT_ID}:
+            if cid:
+                try:
+                    await bot.send_message(
+                        cid,
+                        f"💓 <b>Ruka Sarashina is Online!</b>\n"
+                        f"• <b>Bot:</b> <code>@{html.escape(_BOT_USERNAME)}</code>\n"
+                        f"• <b>Database:</b> <code>{html.escape(str(db_status))}</code>\n"
+                        f"• <b>Guard &amp; Telemetry:</b> <code>Active ⚡</code>",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+        await bot.delete_webhook(drop_pending_updates=True)
+        allowed = dp.resolve_used_update_types()
+        while True:
+            try:
+                await dp.start_polling(bot, polling_timeout=30, allowed_updates=allowed)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                LOGGER.warning(f"[POLLING] Reconnecting: {e}")
+                await asyncio.sleep(3)
+    finally:
+        if ka_task:
+            ka_task.cancel()
+        if web_runner:
+            await web_runner.cleanup()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
