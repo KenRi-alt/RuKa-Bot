@@ -1,29 +1,14 @@
 # Ruka-Bot - Telegram Group Management Bot
 # Copyright (C) 2023-2025 Ishikki Akabane <https://github.com/ishikki-akabane>
+# Modified & Upgraded by Kenny (https://t.me/Nocis_creed) & Raven (https://t.me/dont_try_to_copy_mee)
 #
-# This file is part of Ruka-Bot.
-#
-# Ruka-Bot is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# Ruka-Bot is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with Ruka-Bot.  If not, see <https://www.gnu.org/licenses/>.
-
+# This file is part of Ruka-Bot (GNU AGPL v3.0 - https://www.gnu.org/licenses/).
 
 import os
-import sys
-import logging
 import time
-# from MeowCore import MeowCore
+import logging
+from logging.handlers import RotatingFileHandler
 
-# Enable Logging========================================================================================X
 try:
     os.remove("logs.txt")
 except OSError:
@@ -31,35 +16,23 @@ except OSError:
 
 FORMAT = "[RUKA] %(message)s"
 logging.basicConfig(
-    handlers=[logging.FileHandler("logs.txt"), logging.StreamHandler()],
+    handlers=[
+        RotatingFileHandler("logs.txt", maxBytes=2 * 1024 * 1024, backupCount=1, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
     level=logging.INFO,
     format=FORMAT,
     datefmt="[%X]",
 )
 
 LOGGER = logging.getLogger("RUKA")
-# TIME WATCHER==========================================================================================X
-
 START_TIME = time.time()
-
-# ENVIRONMENT VARIABLE==================================================================================X
 
 from .config import CONFIG_CLASS
 
-
 CONFIG = CONFIG_CLASS()
 
-
 LOGGER.info("====================X======================")
-LOGGER.info("|          MADE BY ISHIKKI AKABANE        |")
+LOGGER.info("|             MADE BY KENNY               |")
+LOGGER.info("|           CO-CREATOR: RAVEN             |")
 LOGGER.info("====================X======================")
-
-try:
-    # MEOWCORE_CLIENT = MeowCore(
-    #     api_key=CONFIG.MEOW_API_TOKEN,
-    #     bot_name="rukabot",
-    # )
-    LOGGER.info("MeowCore initialized")
-    # MEOWCORE_CLIENT.load_plugins(download_dir="RUKA/plugins")
-except Exception as err:
-    LOGGER.info(f"MeowCore initialization failed: {err}")
