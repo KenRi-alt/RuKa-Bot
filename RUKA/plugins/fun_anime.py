@@ -29,7 +29,6 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://ruka-bot-sy8s.on
 
 
 class _BoundedCache(OrderedDict):
-    """RAM-safe LRU cache for Render's 512MB container."""
     def __init__(self, maxsize: int = 200):
         super().__init__()
         self.maxsize = maxsize
@@ -82,8 +81,19 @@ QUOTES = [
     ("Hard work is worthless for those that do not believe in themselves.", "Naruto Uzumaki", "Naruto"),
     ("If you don't take risks, you can't create a future.", "Monkey D. Luffy", "One Piece"),
     ("The world isn't perfect. But it's there for us, doing the best it can.", "Roy Mustang", "Fullmetal Alchemist"),
-    ("Even if we forget the faces of our friends, we will never forget the bonds carved into our souls.", "Otonashi", "Angel Beats!"),
     ("Power comes in response to a need, not a desire.", "Son Goku", "Dragon Ball Z"),
+    ("Stand up and walk. Keep moving forward. You've got two good legs.", "Edward Elric", "Fullmetal Alchemist: Brotherhood"),
+    ("Fear is not evil. It tells you what your weakness is.", "Gildarts Clive", "Fairy Tail"),
+    ("The only ones who should kill are those who are prepared to be killed.", "Lelouch Lamperouge", "Code Geass"),
+    ("People's lives don't end when they die. It ends when they lose faith.", "Itachi Uchiha", "Naruto Shippuden"),
+    ("If you win, you live. If you lose, you die. If you don't fight, you can't win!", "Eren Yeager", "Attack on Titan"),
+    ("Knowing what it feels to be in pain is exactly why we try to be kind to others.", "Jiraiya", "Naruto"),
+    ("A lesson without pain is meaningless.", "Edward Elric", "Fullmetal Alchemist: Brotherhood"),
+    ("No matter how deep the night, it always turns to day eventually.", "Brook", "One Piece"),
+    ("Arise.", "Sung Jin-Woo", "Solo Leveling"),
+    ("Set your heart ablaze!", "Kyojuro Rengoku", "Demon Slayer"),
+    ("Those who break the rules are scum, but those who abandon their friends are worse than scum.", "Kakashi Hatake", "Naruto"),
+    ("Push past your limits! Right here, right now!", "Yami Sukehiro", "Black Clover"),
 ]
 
 
@@ -114,11 +124,41 @@ def _clean_plain(raw: str | None, limit: int = 800) -> str:
         return "No description available."
     txt = re.sub(r"~!.*?!~", "[Spoiler]", raw, flags=re.S)
     txt = re.sub(r"<[^>]+>", "", txt)
+    txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
     txt = re.sub(r"__(.+?)__|\*\*(.+?)\*\*", lambda m: m.group(1) or m.group(2), txt)
     txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
     if len(txt) > limit:
         txt = txt[:limit].rstrip() + "..."
     return html.escape(txt)
+
+
+def _extract_char_traits(raw: str | None) -> tuple[str | None, str | None, str]:
+    if not raw:
+        return None, None, "No description available."
+    height, bust = None, None
+    kept = []
+
+    for line in raw.splitlines():
+        no_sp = re.sub(r"~!.*?!~", "", line)
+        plain = re.sub(r"[*_`]|<[^>]+>", "", no_sp)
+        plain = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", plain).strip()
+        low = plain.lower()
+
+        if not height and re.match(r"^(height|stature)\s*[:\-]\s*(.+)", low):
+            val = re.split(r"[:\-]", plain, 1)[1].strip()
+            if val and len(val) <= 42:
+                height = val
+                continue
+        if not bust and re.match(r"^(bust|chest|cup\s*size|three\s*sizes?|b/?w/?h|measurements?|vital\s*statistics)\s*[:\-]\s*(.+)", low):
+            val = re.split(r"[:\-]", plain, 1)[1].strip()
+            if val and len(val) <= 48:
+                bust = val
+                continue
+        if not bust and (m_bwh := re.search(r"\b(B\d{2,3}\s*[-/]\s*W\d{2,3}\s*[-/]\s*H\d{2,3}(?:\s*\([^)]+\))?)", plain, re.I)):
+            bust = m_bwh.group(1)
+        kept.append(line)
+
+    return height, bust, _clean_plain("\n".join(kept), limit=260)
 
 
 def _media_pic(m: dict) -> str:
@@ -158,9 +198,8 @@ async def _edit_photo_card(query: CallbackQuery, pic: str, cap: str, btns: Inlin
 async def _edit_caption_card(query: CallbackQuery, cap: str, btns: InlineKeyboardMarkup):
     try:
         await query.message.edit_caption(caption=cap[:1024], reply_markup=btns, parse_mode="HTML")
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e).lower():
-            pass
+    except TelegramBadRequest:
+        pass
 
 
 # ==============================================================================
@@ -242,11 +281,7 @@ def _media_card(m: dict, skey: str = "-", idx: int = 0) -> tuple[str, InlineKeyb
     t_obj = m.get("title") or {}
     main_title = (t_obj.get("english") or t_obj.get("romaji") or "Unknown").strip()
     native = (t_obj.get("native") or "").strip()
-    native_line = (
-        f"<i>{html.escape(native)}</i>\n"
-        if native and native.lower() != main_title.lower()
-        else ""
-    )
+    native_line = f"<i>{html.escape(native)}</i>\n" if native and native.lower() != main_title.lower() else ""
 
     yr = m.get("seasonYear") or (m.get("startDate") or {}).get("year")
     fmt_raw = m.get("format") or "?"
@@ -272,10 +307,7 @@ def _media_card(m: dict, skey: str = "-", idx: int = 0) -> tuple[str, InlineKeyb
     status_line = f"{status} ({' • '.join(meta_parts)})" if meta_parts else status
 
     nxt = m.get("nextAiringEpisode")
-    nxt_line = (
-        f"⏳ <b>Next Ep:</b> <code>Ep {nxt['episode']} in {_countdown(nxt['timeUntilAiring'])}</code>\n"
-        if nxt else ""
-    )
+    nxt_line = f"⏳ <b>Next Ep:</b> <code>Ep {nxt['episode']} in {_countdown(nxt['timeUntilAiring'])}</code>\n" if nxt else ""
 
     studios = [s["name"] for s in ((m.get("studios") or {}).get("nodes") or [])[:2] if s and s.get("name")]
     studio_line = f"🏢 <b>Studio:</b> <code>{html.escape(', '.join(studios) if studios else 'TBA')}</code>\n" if m.get("type") == "ANIME" else ""
@@ -342,10 +374,14 @@ def _char_card(c: dict, ckey: str, idx: int) -> tuple[str, InlineKeyboardMarkup]
     media_obj = c.get("media") or {}
     nodes = media_obj.get("nodes") or []
     edges = media_obj.get("edges") or []
-    shows = ", ".join(
-        (n.get("title") or {}).get("english") or (n.get("title") or {}).get("romaji") or ""
-        for n in nodes if n
-    ) or "Unknown"
+
+    seen_shows = []
+    for n in nodes:
+        if n:
+            t = (n.get("title") or {}).get("english") or (n.get("title") or {}).get("romaji") or ""
+            if t and t not in seen_shows:
+                seen_shows.append(t)
+    shows = ", ".join(seen_shows[:3]) or "Unknown"
 
     va_list = [
         va["name"]["full"]
@@ -357,14 +393,22 @@ def _char_card(c: dict, ckey: str, idx: int) -> tuple[str, InlineKeyboardMarkup]
 
     dob = c.get("dateOfBirth") or {}
     bday = f"{dob['month']}/{dob['day']}" if dob.get("month") and dob.get("day") else "?"
-    intro = _clean_plain(c.get("description"), limit=260)
+    height, bust, intro = _extract_char_traits(c.get("description"))
+
+    body_lines = []
+    if height:
+        body_lines.append(f"📏 <b>Height:</b> <code>{html.escape(height)}</code>")
+    if bust:
+        body_lines.append(f"🎀 <b>Bust / Sizes:</b> <code>{html.escape(bust)}</code>")
+    traits_block = ("\n" + " • ".join(body_lines)) if body_lines else ""
 
     cap = (
         f"🌸 <b>{html.escape(full)}</b>{nat_str}\n\n"
         f"👤 <b>Gender:</b> <code>{html.escape(str(c.get('gender') or '?'))}</code> • "
         f"🎂 <b>Age:</b> <code>{html.escape(str(c.get('age') or '?'))}</code>\n"
         f"🩸 <b>Blood:</b> <code>{html.escape(str(c.get('bloodType') or '?'))}</code> • "
-        f"🎉 <b>B-Day:</b> <code>{bday}</code>\n"
+        f"🎉 <b>B-Day:</b> <code>{bday}</code>"
+        f"{traits_block}\n"
         f"💖 <b>Favorites:</b> <code>{c.get('favourites') or 0:,}</code>\n"
         f"🎙️ <b>Seiyuu (JP):</b> <code>{html.escape(vas)}</code>\n"
         f"📺 <b>Series:</b> <i>{html.escape(shows)}</i>\n\n"
@@ -379,7 +423,7 @@ def _char_card(c: dict, ckey: str, idx: int) -> tuple[str, InlineKeyboardMarkup]
             InlineKeyboardButton(text="⬅️ Prev", callback_data=f"ch_next_{ckey}_{prv}", style="primary"),
             InlineKeyboardButton(text=f"➡️ Next ({idx + 1}/{tot})", callback_data=f"ch_next_{ckey}_{nxt_i}", style="success"),
         ])
-    return cap, InlineKeyboardMarkup(inline_keyboard=rows)
+    return cap[:1024], InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ==============================================================================
@@ -420,9 +464,9 @@ async def char_search(message: Message):
         characters(search: $s, sort: [SEARCH_MATCH, FAVOURITES_DESC]) {
           name { full native } gender age bloodType dateOfBirth { month day }
           favourites description(asHtml: false) image { large } siteUrl
-          media(perPage: 2, sort: POPULARITY_DESC) {
+          media(perPage: 5, sort: POPULARITY_DESC) {
             nodes { title { english romaji } }
-            edges { voiceActors(language: JAPANESE) { name { full } } }
+            edges { voiceActors(language: JAPANESE, sort: FAVOURITES_DESC) { name { full } } }
           }
         }
       }
@@ -474,7 +518,7 @@ async def staff_search(message: Message):
 
 
 # ==============================================================================
-# 3. ANILIST SYNC (RENDER OAUTH REDIRECT + PROFILE + COMPARE + WATCHING/NEXTEP)
+# 3. ANILIST SYNC (RENDER OAUTH, PROFILE, COMPARE, WATCHING/NEXTEP)
 # ==============================================================================
 @router.message(Command("setanilist", prefix="/!"))
 async def set_anilist_cmd(message: Message):
@@ -485,17 +529,13 @@ async def set_anilist_cmd(message: Message):
             auth_url = f"https://anilist.co/api/v2/oauth/authorize?client_id={ANILIST_CLIENT_ID}&redirect_uri={redir}&response_type=token"
             txt = (
                 "🔗 <b>Link Your AniList Account</b>\n\n"
-                "Tap below to authorize on AniList—you'll be redirected straight back to me automatically! 💓\n\n"
+                "Tap below to authorize on AniList—you'll be redirected straight back to me! 💓\n\n"
                 "<i>Or link manually anytime with:</i>\n<code>/setanilist &lt;username&gt;</code>"
             )
             btn_txt = "⚡ Connect AniList Automatically"
         else:
             auth_url = "https://anilist.co/login"
-            txt = (
-                "🔗 <b>Link Your AniList Account</b>\n\n"
-                "Check your AniList username, then run:\n"
-                "<code>/setanilist &lt;your_username&gt;</code>"
-            )
+            txt = "🔗 <b>Link Your AniList Account</b>\n\nCheck your AniList username, then run:\n<code>/setanilist &lt;your_username&gt;</code>"
             btn_txt = "🔗 Open AniList"
         btns = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn_txt, url=auth_url, style="primary")]])
         return await message.reply(txt, reply_markup=btns, parse_mode="HTML")
@@ -634,7 +674,7 @@ async def watching_cmd(message: Message):
 
 
 # ==============================================================================
-# 4. TOP, SEASON, AIRING, SCHEDULE, STUDIO, RANDOM & QUOTE
+# 4. TOP, SEASON, AIRING, SCHEDULE, STUDIO, RANDOM & LIVE /quote
 # ==============================================================================
 async def _build_top(mtype: str, sort_by: str) -> tuple[str, InlineKeyboardMarkup] | tuple[None, None]:
     gql = """
@@ -689,10 +729,8 @@ async def _build_season(season: str, year: int) -> tuple[str, InlineKeyboardMark
         lines.append(f"<b>{i}.</b> {t} — ⭐ <code>{sc}</code>")
     seasons = ("WINTER", "SPRING", "SUMMER", "FALL")
     idx = seasons.index(season)
-    prv_s = seasons[(idx - 1) % 4]
-    prv_y = year - 1 if idx == 0 else year
-    nxt_s = seasons[(idx + 1) % 4]
-    nxt_y = year + 1 if idx == 3 else year
+    prv_s, prv_y = seasons[(idx - 1) % 4], year - 1 if idx == 0 else year
+    nxt_s, nxt_y = seasons[(idx + 1) % 4], year + 1 if idx == 3 else year
     btns = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=f"⬅️ {prv_s.title()} {prv_y}", callback_data=f"alsea_{prv_s}_{prv_y}", style="primary"),
         InlineKeyboardButton(text=f"{nxt_s.title()} {nxt_y} ➡️", callback_data=f"alsea_{nxt_s}_{nxt_y}", style="success"),
@@ -734,10 +772,7 @@ async def airing_cmd(message: Message):
         return await message.reply("💢 Anime not found!", parse_mode="HTML")
     t = html.escape((m.get("title") or {}).get("english") or (m.get("title") or {}).get("romaji") or "Unknown")
     nxt = m.get("nextAiringEpisode")
-    if nxt:
-        body = f"📺 <b>Episode {nxt['episode']}</b> airs in <code>{_countdown(nxt['timeUntilAiring'])}</code>!"
-    else:
-        body = f"📺 <b>Status:</b> <code>{STATUS_MAP.get(m.get('status') or '', m.get('status') or 'Unknown')}</code>"
+    body = f"📺 <b>Episode {nxt['episode']}</b> airs in <code>{_countdown(nxt['timeUntilAiring'])}</code>!" if nxt else f"📺 <b>Status:</b> <code>{STATUS_MAP.get(m.get('status') or '', m.get('status') or 'Unknown')}</code>"
     btn = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="📄 Open Card", callback_data=f"al_load_{m['id']}_-_0", style="success"),
         InlineKeyboardButton(text="🔗 AniList", url=m["siteUrl"], style="primary"),
@@ -820,45 +855,70 @@ async def random_anime_cmd(message: Message):
     await message.reply_photo(_media_pic(items[0]), caption=cap, reply_markup=btns, parse_mode="HTML")
 
 
+async def _fetch_quote() -> tuple[str, str, str]:
+    try:
+        s = await _session()
+        async with s.get("https://api.animechan.io/v1/quotes/random", timeout=aiohttp.ClientTimeout(total=6)) as r:
+            if r.status == 200:
+                j = await r.json()
+                d = j.get("data") or {}
+                if d.get("content"):
+                    return (
+                        d["content"],
+                        (d.get("character") or {}).get("name") or "Unknown",
+                        (d.get("anime") or {}).get("name") or "Anime",
+                    )
+    except Exception:
+        pass
+    return random.choice(QUOTES)
+
+
 @router.message(Command("quote", prefix="/!"))
 async def quote_cmd(message: Message):
-    q, who, series = random.choice(QUOTES)
+    q, who, series = await _fetch_quote()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💬 Next Quote", callback_data="al_quote", style="primary")]])
     await message.reply(
         f"💬 <blockquote>“{html.escape(q)}”</blockquote>\n— <b>{html.escape(who)}</b> (<i>{html.escape(series)}</i>) 🌸",
+        reply_markup=kb,
         parse_mode="HTML",
     )
 
 
 # ==============================================================================
-# 5. IN-PLACE ANILIST CALLBACKS (ZERO SPAM, RESTART-SAFE)
+# 5. IN-PLACE ANILIST CALLBACKS
 # ==============================================================================
 @router.callback_query(F.data.startswith(("al_", "ch_next_", "alu_", "altop_", "alsea_")))
 async def anilist_callbacks(query: CallbackQuery):
     d = query.data
 
-    # --- Top Anime/Manga Switcher ---
+    if d == "al_quote":
+        q, who, series = await _fetch_quote()
+        try:
+            await query.message.edit_text(
+                f"💬 <blockquote>“{html.escape(q)}”</blockquote>\n— <b>{html.escape(who)}</b> (<i>{html.escape(series)}</i>) 🌸",
+                reply_markup=query.message.reply_markup,
+                parse_mode="HTML",
+            )
+        except TelegramBadRequest:
+            pass
+        return await query.answer()
+
     if d.startswith("altop_"):
         _, mtype, sort_by = d.split("_", 2)
         txt, btns = await _build_top(mtype, sort_by)
         if txt:
-            try:
-                await query.message.edit_text(txt, reply_markup=btns, parse_mode="HTML")
-            except TelegramBadRequest:
-                pass
+            try: await query.message.edit_text(txt, reply_markup=btns, parse_mode="HTML")
+            except TelegramBadRequest: pass
         return await query.answer()
 
-    # --- Season Switcher ---
     if d.startswith("alsea_"):
         _, season, yr_s = d.split("_")
         txt, btns = await _build_season(season, int(yr_s))
         if txt:
-            try:
-                await query.message.edit_text(txt, reply_markup=btns, parse_mode="HTML")
-            except TelegramBadRequest:
-                pass
+            try: await query.message.edit_text(txt, reply_markup=btns, parse_mode="HTML")
+            except TelegramBadRequest: pass
         return await query.answer()
 
-    # --- Character Pagination ---
     if d.startswith("ch_next_"):
         _, _, ckey, idx_s = d.split("_")
         chars = CHAR_CACHE.get(ckey)
@@ -870,7 +930,6 @@ async def anilist_callbacks(query: CallbackQuery):
         await _edit_photo_card(query, pic, cap, btns)
         return await query.answer()
 
-    # --- AniList User Profile Tabs ---
     if d.startswith("alu_"):
         _, kind, uname = d.split("_", 2)
         u = AL_USER_CACHE.get(uname)
@@ -906,7 +965,6 @@ async def anilist_callbacks(query: CallbackQuery):
         await _edit_caption_card(query, cap, back_btn)
         return await query.answer()
 
-    # --- Media Search Pagination ---
     if d.startswith("al_next_"):
         _, _, skey, idx_s = d.split("_")
         items = SEARCH_CACHE.get(skey)
@@ -917,7 +975,6 @@ async def anilist_callbacks(query: CallbackQuery):
         await _edit_photo_card(query, _media_pic(items[idx]), cap, btns)
         return await query.answer()
 
-    # --- Media Load (Prequel / Sequel / Airing -> Full Card) & Back ---
     if d.startswith(("al_load_", "al_back_")):
         _, _, mid_s, skey, idx_s = d.split("_")
         m = await _get_media(int(mid_s))
@@ -930,7 +987,6 @@ async def anilist_callbacks(query: CallbackQuery):
             await _edit_photo_card(query, _media_pic(m), cap, btns)
         return await query.answer()
 
-    # --- Media Sub-Tabs (Synopsis / Cast / Similar) ---
     if d.startswith(("al_syn_", "al_cast_", "al_rec_")):
         _, act, mid_s, skey, idx_s = d.split("_")
         mid = int(mid_s)
