@@ -18,15 +18,16 @@ _FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont | ImageFont.ImageFont
 _USING_CUSTOM_FONT = False
 _FONT_FETCH_DONE = False
 
+# Synced copyright-free ranks + signature neon theme per tier!
 RANKS = [
-    (0, "Newbie", 1),
-    (100, "Genin", 2),
-    (300, "Chunin", 3),
-    (600, "Jonin", 4),
-    (1000, "Hashira", 5),
-    (2000, "Hokage", 6),
-    (3500, "Ruka's Favorite", 7),
-    (6000, "Mythic Sovereign", 8),
+    (0, "Newcomer", 1, (80, 225, 255), (160, 195, 255)),
+    (500, "Apprentice", 2, (95, 240, 175), (80, 225, 255)),
+    (1500, "Vanguard", 3, (90, 165, 255), (120, 240, 255)),
+    (3500, "Phantom", 4, (190, 105, 255), (255, 95, 185)),
+    (7500, "Archon", 5, (255, 90, 115), (255, 185, 90)),
+    (15000, "Grandmaster", 6, (255, 210, 82), (255, 125, 175)),
+    (30000, "Ruka's Favorite", 7, (255, 79, 163), (255, 210, 87)),
+    (60000, "Mythic Sovereign", 8, (255, 79, 163), (76, 230, 255)),
 ]
 
 
@@ -117,7 +118,7 @@ def _fit_font(draw: ImageDraw.ImageDraw, text: str, max_w: int, start: int, min_
 
 def _text(d: ImageDraw.ImageDraw, xy: tuple[int, int], text: str, font, fill, anchor: str = "lm", shadow: bool = True):
     if shadow:
-        d.text((xy[0] + 2, xy[1] + 2), text, font=font, fill=(0, 0, 0, 175), anchor=anchor)
+        d.text((xy[0] + 2, xy[1] + 2), text, font=font, fill=(0, 0, 0, 180), anchor=anchor)
     d.text(xy, text, font=font, fill=fill, anchor=anchor)
 
 
@@ -184,7 +185,7 @@ def _glass(canvas: Image.Image, box: tuple[int, int, int, int], radius: int = 18
     pd = ImageDraw.Draw(panel)
     pd.rounded_rectangle(box, radius=radius, fill=fill, outline=border, width=width)
     if sheen and (box[2] - box[0]) > 40:
-        pd.line((box[0] + radius, box[1] + 2, box[2] - radius, box[1] + 2), fill=(255, 255, 255, 65), width=2)
+        pd.line((box[0] + radius, box[1] + 2, box[2] - radius, box[1] + 2), fill=(255, 255, 255, 70), width=2)
     canvas.alpha_composite(panel)
 
 
@@ -234,10 +235,14 @@ def _circle_pfp(pfp_bytes: BytesIO | None, size: int = 200,
     aura = aura.filter(ImageFilter.GaussianBlur(radius=9))
     out.alpha_composite(aura)
 
-    d = ImageDraw.Draw(out)
-    d.ellipse((13, 13, full - 13, full - 13), fill=(*ring1, 255))
-    d.ellipse((17, 17, full - 17, full - 17), fill=(*ring2, 255))
-    d.ellipse((21, 21, full - 21, full - 21), fill=(18, 22, 42, 255))
+    # 2x supersampled crisp metallic rings
+    s2 = full * 2
+    rings = Image.new("RGBA", (s2, s2), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(rings)
+    rd.ellipse((26, 26, s2 - 26, s2 - 26), fill=(*ring1, 255))
+    rd.ellipse((34, 34, s2 - 34, s2 - 34), fill=(*ring2, 255))
+    rd.ellipse((42, 42, s2 - 42, s2 - 42), fill=(18, 22, 42, 255))
+    out.alpha_composite(rings.resize((full, full), Image.Resampling.LANCZOS))
 
     pfp = None
     if pfp_bytes:
@@ -257,9 +262,9 @@ def _circle_pfp(pfp_bytes: BytesIO | None, size: int = 200,
         else:
             _draw_sparkle(pd, size // 2, size // 2, size // 3, (*ring2, 225))
 
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
-    pfp.putalpha(mask)
+    mask = Image.new("L", (size * 2, size * 2), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 2, size * 2), fill=255)
+    pfp.putalpha(mask.resize((size, size), Image.Resampling.LANCZOS))
     out.paste(pfp, (pad, pad), pfp)
 
     d = ImageDraw.Draw(out)
@@ -281,89 +286,90 @@ def _draw_stat_badge(d: ImageDraw.ImageDraw, cx: int, cy: int, kind: str, col: t
         d.line((cx - 12, cy - 12, cx + 12, cy + 12), fill=(255, 255, 255, 240), width=4)
 
 
-def _rank_meta(xp: int, rank_name: str) -> tuple[int, int, int, int, str]:
-    cur_req, _, stars = RANKS[0]
+def _rank_meta(xp: int, rank_name: str):
+    cur_req, _, stars, c1, c2 = RANKS[0]
     nxt_req, nxt_name = None, "MAX"
-    for i, (req, nm, st) in enumerate(RANKS):
+    for i, (req, nm, st, r_c1, r_c2) in enumerate(RANKS):
         if xp >= req or nm.lower() == rank_name.lower():
-            cur_req, stars = req, st
+            cur_req, stars, c1, c2 = req, st, r_c1, r_c2
             if i + 1 < len(RANKS):
                 nxt_req, nxt_name = RANKS[i + 1][0], RANKS[i + 1][1]
             else:
                 nxt_req, nxt_name = None, "MAX"
     if nxt_req is None:
-        return stars, xp, xp, 100, "MAX"
+        return stars, xp, xp, 100, "MAX", c1, c2
     span = max(1, nxt_req - cur_req)
     prog = max(0, xp - cur_req)
     pct = min(100, max(4, int((prog / span) * 100)))
-    return stars, prog, span, pct, nxt_name
+    return stars, prog, span, pct, nxt_name, c1, c2
 
 
 def _export(img: Image.Image, name: str) -> BytesIO:
     out = BytesIO()
     out.name = name
-    img.convert("RGB").save(out, format="JPEG", quality=94, optimize=True)
+    # subsampling=0 (4:4:4) keeps neon pink/cyan text and borders razor-sharp
+    img.convert("RGB").save(out, format="JPEG", quality=95, subsampling=0, optimize=True)
     out.seek(0)
     return out
 
 
 # ==============================================================================
-# 1. ELITE TRAINER & RANK CARD
+# 1. ELITE TRAINER & RANK CARD (Dynamic Rank-Tier Colors!)
 # ==============================================================================
 def generate_4k_profile(
-    user_name: str, user_id: int, rank: str = "Newbie", xp: int = 0,
+    user_name: str, user_id: int, rank: str = "Newcomer", xp: int = 0,
     gems: int = 100, rep: int = 0, wins: int = 0, losses: int = 0,
     gender: str = "Not Set", spouse: str = "Single", pfp_bytes: BytesIO = None
 ) -> BytesIO:
-    pink, cyan, gold = (255, 79, 163), (76, 230, 255), (255, 210, 87)
-    bg = _exotic_canvas(accent1=pink, accent2=cyan, tint=(15, 12, 34, 178))
+    gold = (255, 210, 87)
+    stars, prog, span, pct, nxt_name, c1, c2 = _rank_meta(xp, rank)
+    bg = _exotic_canvas(accent1=c1, accent2=c2, tint=(15, 12, 34, 178))
     d = ImageDraw.Draw(bg)
 
-    stars, prog, span, pct, nxt_name = _rank_meta(xp, rank)
-    _draw_sparkle(d, 58, 62, 16, (*pink, 255))
+    _draw_sparkle(d, 58, 62, 16, (*c1, 255))
     _text(d, (84, 51), "RUKA ELITE CARD", font=_font(31), fill=(255, 255, 255, 255))
-    _text(d, (84, 80), "OFFICIAL SHINOBI & GUILD DOSSIER", font=_font(14), fill=(170, 220, 255, 225), shadow=False)
+    _text(d, (84, 80), "OFFICIAL GUILD DOSSIER", font=_font(14), fill=(170, 220, 255, 225), shadow=False)
 
     for i in range(stars):
         _draw_star5(d, 782 - i * 24, 62, 10, 4, (*gold, 255))
-    rk_txt = _clean(rank, "NEWBIE").upper()[:18]
+    rk_txt = _clean(rank, "NEWCOMER").upper()[:18]
     _pill(bg, (808, 39, 1038, 85), rk_txt, _fit_font(d, rk_txt, 210, 23, 15), bg=(48, 26, 70, 240), border=(*gold, 235), text_col=(*gold, 255), radius=14)
 
-    _glass(bg, (32, 110, 674, 212), radius=18, fill=(20, 24, 48, 212), border=(*cyan, 175), width=2, sheen=True)
+    _glass(bg, (32, 110, 674, 212), radius=18, fill=(20, 24, 48, 212), border=(*c2, 185), width=2, sheen=True)
     d = ImageDraw.Draw(bg)
     uname = _clean(user_name, "Adventurer")[:20]
-    _text(d, (52, 144), uname, font=_fit_font(d, uname, 590, 44, 24), fill=(255, 210, 235, 255))
+    _text(d, (52, 144), uname, font=_fit_font(d, uname, 590, 44, 24), fill=(255, 215, 238, 255))
     _text(d, (52, 188), f"Gender: {_clean(gender, 'Not Set')}   •   Partner: {_clean(spouse, 'Single')[:16]}", font=_font(22), fill=(185, 215, 248, 240))
 
     tot_d = wins + losses
     wr = f"{round((wins / tot_d) * 100)}%" if tot_d else "0%"
     tiles = [
-        (32, 226, 345, 354, "xp", cyan, "EXPERIENCE", f"{xp:,} XP"),
+        (32, 226, 345, 354, "xp", c2, "EXPERIENCE", f"{xp:,} XP"),
         (361, 226, 674, 354, "gems", gold, "RUKA GEMS", f"{gems:,}"),
-        (32, 370, 345, 498, "rep", pink, "REPUTATION", f"{rep:,} REP"),
+        (32, 370, 345, 498, "rep", c1, "REPUTATION", f"{rep:,} REP"),
         (361, 370, 674, 498, "duel", (255, 110, 110), "DUEL RECORD", f"{wins}W - {losses}L ({wr})"),
     ]
     for x1, y1, x2, y2, kind, col, lbl, val in tiles:
-        _glass(bg, (x1, y1, x2, y2), radius=16, fill=(18, 22, 44, 218), border=(*col, 190), width=2, sheen=True)
+        _glass(bg, (x1, y1, x2, y2), radius=16, fill=(18, 22, 44, 218), border=(*col, 195), width=2, sheen=True)
         d = ImageDraw.Draw(bg)
         _draw_stat_badge(d, x1 + 42, (y1 + y2) // 2, kind, col)
         _text(d, (x1 + 80, y1 + 38), lbl, font=_font(18), fill=(*col, 245))
         _text(d, (x1 + 80, y1 + 86), val, font=_fit_font(d, val, (x2 - x1) - 96, 36, 20), fill=(255, 255, 255, 255))
 
-    _glass(bg, (32, 514, 674, 682), radius=18, fill=(18, 22, 44, 218), border=(*pink, 180), width=2, sheen=True)
+    _glass(bg, (32, 514, 674, 682), radius=18, fill=(18, 22, 44, 218), border=(*c1, 185), width=2, sheen=True)
     d = ImageDraw.Draw(bg)
-    _text(d, (52, 550), f"NEXT: {_clean(nxt_name).upper()}", font=_font(23), fill=(255, 200, 228, 255))
-    _text(d, (654, 550), f"{prog:,} / {span:,} XP ({pct}%)", font=_font(22), fill=(*cyan, 255), anchor="rm")
+    _text(d, (52, 550), f"NEXT: {_clean(nxt_name).upper()}", font=_font(23), fill=(255, 205, 232, 255))
+    _text(d, (654, 550), f"{prog:,} / {span:,} XP ({pct}%)", font=_font(22), fill=(*c2, 255), anchor="rm")
     d.rounded_rectangle((52, 584, 654, 622), radius=18, fill=(32, 36, 66, 255), outline=(110, 135, 190, 160), width=2)
     fill_w = max(36, int(602 * (pct / 100)))
-    d.rounded_rectangle((52, 584, 52 + fill_w, 622), radius=18, fill=(*pink, 255))
-    d.rounded_rectangle((58, 588, 46 + fill_w, 599), radius=6, fill=(255, 205, 235, 145))
-    _text(d, (52, 654), f"Total Earned: {xp:,} XP  •  Keep chatting & dueling!", font=_font(19), fill=(190, 215, 245, 230))
+    d.rounded_rectangle((52, 584, 52 + fill_w, 622), radius=18, fill=(*c1, 255))
+    d.rounded_rectangle((58, 588, 46 + fill_w, 599), radius=6, fill=(255, 255, 255, 115))
+    _text(d, (52, 654), f"Rank Perks: +{stars * 3}% Duel/Boss DMG  •  +{stars * 20} Daily Gems", font=_font(18), fill=(195, 220, 250, 235))
 
-    _glass(bg, (690, 110, 1048, 682), radius=22, fill=(20, 22, 46, 218), border=(*pink, 230), width=3, glow=pink, sheen=True)
-    _pill(bg, (714, 128, 1024, 174), f"IDNo.  {user_id}", _font(23), bg=(30, 36, 68, 240), border=(*cyan, 205), text_col=(220, 244, 255, 255))
+    _glass(bg, (690, 110, 1048, 682), radius=22, fill=(20, 22, 46, 218), border=(*c1, 230), width=3, glow=c1, sheen=True)
+    _pill(bg, (714, 128, 1024, 174), f"IDNo.  {user_id}", _font(23), bg=(30, 36, 68, 240), border=(*c2, 205), text_col=(220, 244, 255, 255))
 
-    pfp = _circle_pfp(pfp_bytes, size=256, ring1=pink, ring2=cyan, initial=uname[:1])
+    pfp = _circle_pfp(pfp_bytes, size=256, ring1=c1, ring2=c2, initial=uname[:1])
     bg.paste(pfp, (869 - pfp.width // 2, 336 - pfp.height // 2), pfp)
 
     power = max(1000, xp * 10 + gems + wins * 250 + rep * 50)
@@ -424,9 +430,9 @@ def generate_4k_anime_card(title: str, score: str, genres: str, status: str, cov
             cover_bytes.seek(0)
             cover = Image.open(cover_bytes).convert("RGBA")
             cover = ImageOps.fit(cover, (328, 544), method=Image.Resampling.LANCZOS)
-            mask = Image.new("L", (328, 544), 0)
-            ImageDraw.Draw(mask).rounded_rectangle((0, 0, 328, 544), radius=14, fill=255)
-            cover.putalpha(mask)
+            mask = Image.new("L", (656, 1088), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, 656, 1088), radius=28, fill=255)
+            cover.putalpha(mask.resize((328, 544), Image.Resampling.LANCZOS))
             bg.paste(cover, (46, 124), cover)
         except Exception:
             pass
@@ -447,7 +453,7 @@ def generate_4k_anime_card(title: str, score: str, genres: str, status: str, cov
 
 
 # ==============================================================================
-# 4. NAKAMA LINEAGE FAMILY TREE (With Initial Monograms for Hidden PFPs)
+# 4. NAKAMA LINEAGE FAMILY TREE
 # ==============================================================================
 def generate_family_tree(
     user_name: str, user_pfp: BytesIO | None,
