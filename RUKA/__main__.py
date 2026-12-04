@@ -39,14 +39,14 @@ from RUKA.utils.perms import is_user_admin
 
 
 class _BoundedMap(OrderedDict):
-    def __init__(self, cap: int):
-        super().__init__()
+    def _init_(self, cap: int):
+        super()._init_()
         self.cap = cap
 
-    def __setitem__(self, k, v):
+    def _setitem_(self, k, v):
         if k in self:
             self.move_to_end(k)
-        super().__setitem__(k, v)
+        super()._setitem_(k, v)
         if len(self) > self.cap:
             self.popitem(last=False)
 
@@ -219,7 +219,7 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                         url = f"https://t.me/{fs.lstrip('@')}" if str(fs).startswith("@") else "https://t.me/RukaSarashinaUpdates"
                         btn = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Join Updates Channel", url=url, style="primary")]])
                         if is_msg:
-                            return await event.answer("🔒 <b>Join our updates channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
+                            return await event.answer(f"🔒 <b>Join our updates channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
                         return await event.answer("🔒 Join our updates channel first!", show_alert=True)
 
         if is_msg and chat.type in ("group", "supergroup"):
@@ -262,6 +262,7 @@ async def main():
     bot = Bot(token=CONFIG.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     web_runner = None
     ka_task = None
+    hexa_task = None
 
     try:
         me = await bot.get_me()
@@ -273,7 +274,7 @@ async def main():
 
         @dp.errors()
         async def error_telemetry(event: ErrorEvent):
-            err = "".join(traceback.format_exception(type(event.exception), event.exception, event.exception.__traceback__))[-1400:]
+            err = "".join(traceback.format_exception(type(event.exception), event.exception, event.exception._traceback_))[-1400:]
             LOGGER.error(f"[ERROR] {err}")
             ehash = hash(err[-300:])
             now = time.time()
@@ -297,11 +298,12 @@ async def main():
         from RUKA.plugins.fun_anime import router as fun_router
         from RUKA.plugins.extra_fun import router as extra_router
         from RUKA.plugins.ai_ruka import router as ai_router
+        from RUKA.plugins.hexa_farmer import router as hexa_router
 
         for r in (
             start_router, admin_router, owner_router, db_router,
             settings_router, locks_router, games_router, social_router,
-            fun_router, extra_router, ai_router,
+            fun_router, extra_router, ai_router, hexa_router,
         ):
             dp.include_router(r)
 
@@ -338,6 +340,19 @@ async def main():
 
         LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - Global HTML + Directory Guard Active!)")
 
+        # ---------------------------------------------------------------
+        # HeXa auto-farmer (Telethon user session, independent of aiogram)
+        # Toggle with /hexa and /hexastop in Telegram.
+        # ---------------------------------------------------------------
+        try:
+            if os.getenv("HEXA_AUTOSTART", "off").lower() == "on":
+                from RUKA.plugins.hexa_farmer import HexaFarmer
+                bot.hexa_farmer = HexaFarmer(bot)
+                hexa_task = asyncio.create_task(bot.hexa_farmer.start())
+                LOGGER.info("[HEXA] autostart requested")
+        except Exception as e:
+            LOGGER.warning(f"[HEXA] autostart skipped: {e}")
+
         for cid in {CONFIG.LOGS_CHANNEL, CONFIG.SUPPORT_CHAT_ID}:
             if cid:
                 try:
@@ -365,10 +380,18 @@ async def main():
     finally:
         if ka_task:
             ka_task.cancel()
+        if hexa_task:
+            hexa_task.cancel()
+        try:
+            hf = getattr(bot, "hexa_farmer", None)
+            if hf is not None:
+                await hf.stop()
+        except Exception:
+            pass
         if web_runner:
             await web_runner.cleanup()
         await bot.session.close()
 
 
-if __name__ == "__main__":
+if _name_ == "_main_":
     asyncio.run(main())
