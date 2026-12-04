@@ -42,14 +42,14 @@ class _NameCache(OrderedDict):
 NAME_CACHE = _NameCache()
 
 ALL_ITEMS = [
-    {"key": "katana", "name": "Katana Blade", "price": 5000, "cat": "combat", "desc": "+15 Duel ATK & +55 Boss DMG"},
-    {"key": "demon_blade", "name": "Demon Blade", "price": 8500, "cat": "combat", "desc": "+25 Duel ATK, +95 Boss & Pierce"},
-    {"key": "armor", "name": "Heavy Armor", "price": 3000, "cat": "combat", "desc": "+25 Duel HP, +35 Raid HP & /rob def"},
+    {"key": "katana", "name": "Katana Blade", "price": 5000, "cat": "combat", "desc": "+15 Duel ATK, +55 Boss & 10% Pen"},
+    {"key": "demon_blade", "name": "Demon Blade", "price": 8500, "cat": "combat", "desc": "+25 Duel ATK, +95 Boss & 25% Pen"},
+    {"key": "armor", "name": "Heavy Armor", "price": 3000, "cat": "combat", "desc": "+25 Duel HP, +35 Raid HP & -30% Boss DMG"},
     {"key": "cloak", "name": "Stealth Cloak", "price": 2500, "cat": "combat", "desc": "+25% /rob success chance"},
     {"key": "gold_ring", "name": "Gold Ring", "price": 1800, "cat": "util", "desc": "+150 Daily & +100 /date Gems"},
     {"key": "smoke_bomb", "name": "Smoke Bomb", "price": 1200, "cat": "util", "desc": "0 /rob fine & 50% Duel bet refund"},
-    {"key": "revive", "name": "Revive Potion", "price": 2200, "cat": "util", "desc": "Revives from /kill & Fallen Boss Raid"},
-    {"key": "energy", "name": "Energy Drink", "price": 800, "cat": "util", "desc": "+150 XP, Duel boost, or Raid Heal"},
+    {"key": "revive", "name": "Revive Potion", "price": 2200, "cat": "util", "desc": "Revives from /kill & Raid Death (1/raid)"},
+    {"key": "energy", "name": "Energy Drink", "price": 800, "cat": "util", "desc": "+150 XP, Duel boost, or +45 Raid HP"},
     {"key": "lucky_charm", "name": "Lucky Charm", "price": 1500, "cat": "util", "desc": "+8% win odds on next 3 /bet or /slot"},
     {"key": "xp_boost", "name": "2x XP Scroll", "price": 1400, "cat": "util", "desc": "Double chat & duel XP for 30 mins"},
 ]
@@ -67,10 +67,26 @@ FALLBACK_TRIVIA = [
 ]
 
 BOSS_ROSTER = {
-    "Chronos Sovereign": {"hp": 4500, "title": "Keeper of Fractured Time", "ult": "⏳ Temporal Collapse", "skills": [("⏳ Time Barrier", "shield"), ("🌀 Chronos Stasis", "stun")]},
-    "Abyssal Empress": {"hp": 5200, "title": "Queen of the Void", "ult": "🌑 Eclipse Requiem", "skills": [("👁️ Mirage Veil", "dodge"), ("🩸 Soul Siphon", "heal")]},
-    "Crimson Valiant": {"hp": 5800, "title": "Ashen Warlord", "ult": "🔥 Cataclysmic Nova", "skills": [("🔥 Flame Counter", "reflect"), ("🌋 Magma Armor", "shield")]},
-    "Astral Leviathan": {"hp": 6800, "title": "Starfall Colossal", "ult": "☄️ Starfall Annihilation", "skills": [("💎 Starlight Aegis", "shield"), ("⚡ Abyssal Roar", "stun")]},
+    "Chronos Sovereign": {
+        "hp": 4500, "def": 0.18, "title": "Keeper of Fractured Time", "ult": "⏳ Temporal Sever",
+        "kill_line": "Chronos severed time as {n} lunged—{n} tried to dodge, but the rift cleaved them fatally.",
+        "skills": [("⏳ Time Barrier", "shield"), ("🌀 Chronos Stasis", "stun")],
+    },
+    "Abyssal Empress": {
+        "hp": 5200, "def": 0.20, "title": "Queen of the Void", "ult": "🌑 Eclipse Guillotine",
+        "kill_line": "Abyssal Empress unleashed Eclipse Guillotine—{n} rolled back, yet shadow blades took their head.",
+        "skills": [("👁️ Mirage Veil", "dodge"), ("🩸 Soul Siphon", "heal")],
+    },
+    "Crimson Valiant": {
+        "hp": 5800, "def": 0.22, "title": "Ashen Warlord", "ult": "🔥 Domain: Cataclysm",
+        "kill_line": "As {n} attacked, Crimson Valiant opened Domain—{n} tried to dodge, but it sliced their head off.",
+        "skills": [("🔥 Flame Counter", "reflect"), ("🌋 Magma Bastion", "shield")],
+    },
+    "Astral Leviathan": {
+        "hp": 6800, "def": 0.25, "title": "Starfall Colossal", "ult": "☄️ Gravity Collapse",
+        "kill_line": "Astral Leviathan crushed gravity as {n} dashed in—too slow to evade, {n} fell permanently.",
+        "skills": [("💎 Starlight Aegis", "shield"), ("⚡ Gravity Crush", "stun")],
+    },
 }
 REEL_ICONS = ("🍫", "🍇", "🍋", "7️⃣")
 
@@ -117,12 +133,9 @@ def _parse_bet(tok: str, bal: int, cap: int) -> tuple[int | None, str | None]:
     if not t.isdigit():
         return None, None
     amt = int(t)
-    if amt < 25:
-        return None, "💢 Minimum wager is <code>25 💎</code>!"
-    if amt > bal:
-        return None, f"💢 Insufficient Gems! Balance: <code>{bal:,} 💎</code>"
-    if amt > mx:
-        return None, f"💢 Max wager is <b>25% of your wealth</b> (<code>{mx:,} 💎</code>)!"
+    if amt < 25: return None, "💢 Minimum wager is <code>25 💎</code>!"
+    if amt > bal: return None, f"💢 Insufficient Gems! Balance: <code>{bal:,} 💎</code>"
+    if amt > mx: return None, f"💢 Max wager is <b>25% of your wealth</b> (<code>{mx:,} 💎</code>)!"
     return amt, None
 
 
@@ -249,8 +262,13 @@ async def balance_cmd(message: Message):
     rk, stars, _, _, _ = _rank_info(s["xp"])
     _, su = await _slot_used(t.id)
     td = s["wins"] + s["losses"]
+    wr = f"{round(s['wins'] / td * 100)}%" if td else "N/A"
     await message.reply(
-        f"💰 <b>{html.escape(t.full_name)}</b>\n\n💎 <b>Gems:</b> <code>{s['gems']:,}</code> (<i>Max 25%: {_max_25(s['gems'], 15000):,}</i>)\n✨ <b>XP:</b> <code>{s['xp']:,}</code> (<i>{rk} {stars}★</i>)\n⭐ <b>Rep:</b> <code>{s['rep']}</code> • 🎒 <b>Gear:</b> <code>{sum(inv.values())}</code> • 🎰 <b>Slots:</b> <code>{max(0, 10 - su)}/10</code>\n⚔️ <b>Duels:</b> <code>{s['wins']}W-{s['losses']}L</code> (<i>WR: {f'{round(s[\"wins\"]/td*100)}%' if td else 'N/A'}</i>)",
+        f"💰 <b>{html.escape(t.full_name)}</b>\n\n"
+        f"💎 <b>Gems:</b> <code>{s['gems']:,}</code> (<i>Max 25%: {_max_25(s['gems'], 15000):,}</i>)\n"
+        f"✨ <b>XP:</b> <code>{s['xp']:,}</code> (<i>{rk} {stars}★</i>)\n"
+        f"⭐ <b>Rep:</b> <code>{s['rep']}</code> • 🎒 <b>Gear:</b> <code>{sum(inv.values())}</code> • 🎰 <b>Slots:</b> <code>{max(0, 10 - su)}/10</code>\n"
+        f"⚔️ <b>Duels:</b> <code>{s['wins']}W-{s['losses']}L</code> (<i>WR: {wr}</i>)",
         parse_mode="HTML",
     )
 
@@ -483,17 +501,25 @@ async def use_sell_cmd(message: Message):
 
 
 # ==============================================================================
-# 4. TACTICAL PVP /duel & DANGEROUS MULTI-PHASE /boss (Max 2/Day)
+# 4. TACTICAL PVP /duel & HARDCORE MULTI-PHASE /boss (Real DEF, Pen, Fatalities)
 # ==============================================================================
 def _duel_view(d: dict) -> tuple[str, InlineKeyboardMarkup]:
     p1, p2 = d["p1"], d["p2"]
-    st = lambda u: (" [" + " ".join(([("🛡️Guard")] if d["guard"][u] else []) + ([f"🩸Bleed({d['bleed'][u]})"] if d["bleed"][u] else [])) + "]") if (d["guard"][u] or d["bleed"][u]) else ""
+    def _st(u):
+        parts = []
+        if d["guard"][u]: parts.append("🛡️Guard")
+        if d["bleed"][u]: parts.append(f"🩸Bleed({d['bleed'][u]})")
+        return (" [" + " ".join(parts) + "]") if parts else ""
+    en1 = "⚡" * d["en"][p1] + "▫️" * (4 - d["en"][p1])
+    en2 = "⚡" * d["en"][p2] + "▫️" * (4 - d["en"][p2])
+    pot = f"💰 Pot: <code>{d['bet'] * 2:,} 💎</code>" if d["bet"] else "🌸 Friendly"
+    logs = "\n".join(f"• {html.escape(x)}" for x in d["logs"][-2:])
+    turn_n = d["n1"] if d["turn"] == p1 else d["n2"]
     txt = (
-        f"⚔️ <b>DUEL ARENA</b> — " + (f"💰 Pot: <code>{d['bet'] * 2:,} 💎</code>" if d["bet"] else "🌸 Friendly") + "\n\n"
-        f"<b>{html.escape(d['n1'])}</b>{st(p1)}\n{_bar(d['hp'][p1], d['max'][p1])} <code>{d['hp'][p1]}/{d['max'][p1]} HP</code> | {'⚡'*d['en'][p1]+'▫️'*(4-d['en'][p1])}\n\n"
-        f"<b>{html.escape(d['n2'])}</b>{st(p2)}\n{_bar(d['hp'][p2], d['max'][p2])} <code>{d['hp'][p2]}/{d['max'][p2]} HP</code> | {'⚡'*d['en'][p2]+'▫️'*(4-d['en'][p2])}\n\n"
-        f"<blockquote>" + "\n".join(f"• {html.escape(x)}" for x in d["logs"][-2:]) + "</blockquote>\n\n"
-        f"👉 <b>Turn:</b> {html.escape(d['n1'] if d['turn'] == p1 else d['n2'])}"
+        f"⚔️ <b>DUEL ARENA</b> — {pot}\n\n"
+        f"<b>{html.escape(d['n1'])}</b>{_st(p1)}\n{_bar(d['hp'][p1], d['max'][p1])} <code>{d['hp'][p1]}/{d['max'][p1]} HP</code> | {en1}\n\n"
+        f"<b>{html.escape(d['n2'])}</b>{_st(p2)}\n{_bar(d['hp'][p2], d['max'][p2])} <code>{d['hp'][p2]}/{d['max'][p2]} HP</code> | {en2}\n\n"
+        f"<blockquote>{logs}</blockquote>\n\n👉 <b>Turn:</b> {html.escape(turn_n)}"
     )
     did = d["id"]
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -536,15 +562,17 @@ async def duel_cmd(message: Message):
 def _boss_view(b: dict) -> tuple[str, InlineKeyboardMarkup]:
     hp, mx = b["hp"], b["max"]
     pct = hp / max(1, mx)
-    phase = "💢 PHASE 3: ENRAGED" if pct <= 0.30 else ("⚡ PHASE 2: AWAKENED" if pct <= 0.65 else "🔥 PHASE 1")
+    phase, def_pct = ("💢 P3: DOMAIN", int((b["def"] + 0.12) * 100)) if pct <= 0.30 else (("⚡ P2: AWAKENED", int((b["def"] + 0.06) * 100)) if pct <= 0.65 else ("🔥 P1", int(b["def"] * 100)))
     rem_m = max(0, int((b["expires"] - time.time()) // 60))
-    st_msg = {"shield": "🛡️ <b>Barrier Active!</b> (Use 🔥 Burst)\n", "reflect": "🩸 <b>Counter Stance!</b> (🛡️ Guard!)\n", "dodge": "👁️ <b>Mirage Veil!</b> (Light hits may miss)\n"}.get(b["state"], "")
+    alive = sum(1 for r in b["raiders"].values() if not r["dead"])
+    dead = sum(1 for r in b["raiders"].values() if r["dead"])
+    st_msg = {"shield": "🛡️ <b>Barrier!</b> (🔥 Burst to shatter)\n", "reflect": "🩸 <b>Counter Stance!</b> (🛡️ Guard!)\n", "dodge": "👁️ <b>Mirage Veil!</b> (Light hits miss)\n"}.get(b["state"], "")
     top3 = sorted(b["dmg_log"].items(), key=lambda x: x[1][1], reverse=True)[:3]
     board = " | ".join(f"{html.escape(n)}: <code>{d:,}</code>" for _, (n, d) in top3) or "None yet"
     txt = (
-        f"👹 <b>RAID BOSS: {html.escape(b['name'].upper())}</b>\n<i>{b['title']}</i> • <b>{phase}</b> • ⏱️ <code>{rem_m}m</code>\n\n"
+        f"👹 <b>RAID: {html.escape(b['name'].upper())}</b>\n<i>{b['title']}</i> • <b>{phase}</b> (DEF <code>{def_pct}%</code>) • ⏱️ <code>{rem_m}m</code>\n\n"
         f"{_bar(hp, mx, 10)} <code>{hp:,} / {mx:,} HP</code>\n"
-        f"💢 <b>Boss Rage:</b> <code>{b['rage']}%</code> • 🔥 <b>Combo:</b> <code>+{b['combo'] * 5}%</code>\n"
+        f"💢 <b>Rage:</b> <code>{b['rage']}%</code> • 🔥 <b>Combo:</b> <code>+{b['combo'] * 4}%</code> • 👥 <b>Alive:</b> <code>{alive}</code> 💀<code>{dead}</code>\n"
         f"{st_msg}\n<blockquote>{html.escape(b['last_log'])}</blockquote>\n🏆 <b>Top DPS (≥350 for Loot):</b> {board}"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -560,7 +588,7 @@ async def spawn_boss(message: Message):
     if cid in ACTIVE_BOSS:
         b = ACTIVE_BOSS[cid]
         if now < b["expires"]:
-            return await message.reply(f"👹 <b>{html.escape(b['name'])}</b> is still active! (<code>{b['hp']:,}/{b['max']:,} HP</code>)", parse_mode="HTML")
+            return await message.reply(f"👹 <b>{html.escape(b['name'])}</b> is active! (<code>{b['hp']:,}/{b['max']:,} HP</code>)", parse_mode="HTML")
         ACTIVE_BOSS.pop(cid, None)
 
     today = _today()
@@ -577,9 +605,9 @@ async def spawn_boss(message: Message):
     name = random.choice(list(BOSS_ROSTER.keys()))
     info = BOSS_ROSTER[name]
     ACTIVE_BOSS[cid] = {
-        "name": name, "title": info["title"], "hp": info["hp"], "max": info["hp"], "base_hp": info["hp"],
+        "name": name, "title": info["title"], "hp": info["hp"], "max": info["hp"], "def": info["def"],
         "rage": 0, "state": None, "combo": 0, "dmg_log": {}, "raiders": {},
-        "expires": now + 1200, "last_log": "The Raid Boss emerged! Guard against 100% Rage Ultimates!",
+        "expires": now + 1200, "last_log": "The Raid Boss emerged! If your Raid HP hits 0, you fall permanently!",
     }
     txt, kb = _boss_view(ACTIVE_BOSS[cid])
     await message.reply(txt, reply_markup=kb, parse_mode="HTML")
@@ -602,10 +630,12 @@ async def mini_games(message: Message):
         if err: return await message.reply(err, parse_mode="HTML")
         if bet is None: return await message.reply(f"Usage: <code>/{cmd} [amt|25%]</code>", parse_mode="HTML")
     if cmd == "rps":
-        return await message.reply(f"🎮 <b>Rock, Paper, Scissors!</b>" + (f" (<code>{bet:,} 💎</code>)" if bet else ""), reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🪨 Rock", callback_data=f"lg_rps_{uid}_{bet}_rock", style="primary"), InlineKeyboardButton(text="📄 Paper", callback_data=f"lg_rps_{uid}_{bet}_paper", style="success"), InlineKeyboardButton(text="✂️ Scissors", callback_data=f"lg_rps_{uid}_{bet}_scissors", style="danger")]]), parse_mode="HTML")
+        tag = f" (<code>{bet:,} 💎</code>)" if bet else ""
+        return await message.reply(f"🎮 <b>Rock, Paper, Scissors!</b>{tag}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🪨 Rock", callback_data=f"lg_rps_{uid}_{bet}_rock", style="primary"), InlineKeyboardButton(text="📄 Paper", callback_data=f"lg_rps_{uid}_{bet}_paper", style="success"), InlineKeyboardButton(text="✂️ Scissors", callback_data=f"lg_rps_{uid}_{bet}_scissors", style="danger")]]), parse_mode="HTML")
     if cmd == "guess":
         sec = random.randint(1, 5)
-        return await message.reply(f"🔢 <b>Guess (1–5)!</b>" + (f" (<code>{bet:,} 💎</code> → 3x)" if bet else ""), reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=str(n), callback_data=f"lg_guess_{uid}_{bet}_{sec}_{n}", style="primary") for n in range(1, 6)]]), parse_mode="HTML")
+        tag = f" (<code>{bet:,} 💎</code> → 3x)" if bet else ""
+        return await message.reply(f"🔢 <b>Guess (1–5)!</b>{tag}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=str(n), callback_data=f"lg_guess_{uid}_{bet}_{sec}_{n}", style="primary") for n in range(1, 6)]]), parse_mode="HTML")
 
     q, opts, cor = None, None, 0
     try:
@@ -725,13 +755,15 @@ async def games_cb(query: CallbackQuery):
             ACTIVE_DUELS.pop(did, None); opp = duel["p1"] if uid == duel["p2"] else duel["p2"]
             prize = (duel["bet"] * 2 - (int(duel["bet"] * 0.1) if duel["bet"] >= 500 else 0)) if duel["bet"] else 30
             await update_user_stats(uid, gems=prize, xp=20, wins=1); await update_user_stats(opp, losses=1)
-            await query.message.edit_text(f"⏱️ <b>{html.escape(duel['n1'] if uid == duel['p1'] else duel['n2'])} WINS BY TIMEOUT!</b> (+<code>{prize:,} 💎</code>)", parse_mode="HTML"); return await query.answer()
+            winner_n = duel["n1"] if uid == duel["p1"] else duel["n2"]
+            await query.message.edit_text(f"⏱️ <b>{html.escape(winner_n)} WINS BY TIMEOUT!</b> (+<code>{prize:,} 💎</code>)", parse_mode="HTML"); return await query.answer()
         if act == "ff":
             if uid not in (duel["p1"], duel["p2"]): return await query.answer("❌ Not yours!", show_alert=True)
             ACTIVE_DUELS.pop(did, None); wid = duel["p2"] if uid == duel["p1"] else duel["p1"]
             prize = (duel["bet"] * 2 - (int(duel["bet"] * 0.1) if duel["bet"] >= 500 else 0)) if duel["bet"] else 0
             if prize: await update_user_stats(wid, gems=prize, wins=1); await update_user_stats(uid, losses=1)
-            await query.message.edit_text(f"🏳️ <b>Forfeit!</b> Winner: <b>{html.escape(duel['n2'] if uid == duel['p1'] else duel['n1'])}</b>" + (f" (+<code>{prize:,} 💎</code>)" if prize else ""), parse_mode="HTML"); return await query.answer()
+            wn = duel["n2"] if uid == duel["p1"] else duel["n1"]
+            await query.message.edit_text(f"🏳️ <b>Forfeit!</b> Winner: <b>{html.escape(wn)}</b>" + (f" (+<code>{prize:,} 💎</code>)" if prize else ""), parse_mode="HTML"); return await query.answer()
         if act == "mv":
             mv = parts[4]
             if uid != duel["turn"]: return await query.answer("⏳ Not your turn!", show_alert=True)
@@ -793,77 +825,122 @@ async def games_cb(query: CallbackQuery):
         boss = ACTIVE_BOSS.get(cid)
         if not boss or now >= boss["expires"]:
             ACTIVE_BOSS.pop(cid, None)
-            try: await query.message.edit_text("💨 <b>The Raid Boss escaped!</b> (20m time limit expired—0 loot.)", parse_mode="HTML")
+            try: await query.message.edit_text("💨 <b>The Raid Boss escaped!</b> (Time limit expired—0 loot.)", parse_mode="HTML")
             except Exception: pass
             return await query.answer("💨 Boss escaped!", show_alert=True)
 
         inv, s = await get_inventory(uid), await get_user_stats(uid)
         _, stars, _, _, _ = _rank_info(s["xp"])
         max_rhp = 100 + (35 if inv.get("armor") else 0)
-        raider = boss["raiders"].setdefault(uid, {"hp": max_rhp, "max": max_rhp, "guard": False, "ko_until": 0.0, "name": query.from_user.first_name or "Hero"})
+        un = query.from_user.first_name or "Hero"
+        raider = boss["raiders"].setdefault(uid, {"hp": max_rhp, "max": max_rhp, "guard": False, "burn": 0, "dead": False, "revived": False, "name": un})
+        raider["name"] = un
         if len(boss["raiders"]) > 3 and len(boss["raiders"]) > boss.get("scaled", 3):
             boss["scaled"] = len(boss["raiders"]); boss["hp"] += 750; boss["max"] += 750
 
         if act == "pot":
-            if raider["ko_until"] > now and inv.get("revive", 0) > 0:
-                await add_inventory_item(uid, "revive", -1); raider["ko_until"] = 0.0; raider["hp"] = max_rhp
-                return await query.answer("🧪 Revived to Full Raid HP!", show_alert=True)
-            if inv.get("energy", 0) > 0 and raider["ko_until"] <= now:
-                await add_inventory_item(uid, "energy", -1); raider["hp"] = min(max_rhp, raider["hp"] + 45); BOSS_CD[(cid, uid)] = 0
-                return await query.answer("⚡ +45 Raid HP & Cooldown Reset!", show_alert=True)
-            return await query.answer("🧪 Need Revive Potion (if Fallen) or Energy Drink!", show_alert=True)
+            if raider["dead"]:
+                if raider["revived"]: return await query.answer("💀 Already used your 1 Revive in this raid!", show_alert=True)
+                if inv.get("revive", 0) <= 0: return await query.answer("💀 You are dead! Need a Revive Potion from /shop.", show_alert=True)
+                await add_inventory_item(uid, "revive", -1); raider["dead"] = False; raider["revived"] = True; raider["hp"] = max_rhp
+                boss["last_log"] = f"🧪 {un} used a Revive Potion and rejoined the fight!"
+                txt, kb = _boss_view(boss)
+                try: await query.message.edit_text(txt, reply_markup=kb, parse_mode="HTML")
+                except TelegramBadRequest: pass
+                return await query.answer("🧪 Revived!", show_alert=True)
+            if inv.get("energy", 0) > 0:
+                await add_inventory_item(uid, "energy", -1); raider["hp"] = min(max_rhp, raider["hp"] + 45); raider["burn"] = 0; BOSS_CD[(cid, uid)] = 0
+                return await query.answer("⚡ +45 Raid HP, Burn cleared & CD reset!", show_alert=True)
+            return await query.answer("🧪 Need an Energy Drink!", show_alert=True)
 
-        if raider["ko_until"] > now:
-            return await query.answer(f"💀 You're Fallen! Wait {int(raider['ko_until'] - now)}s or tap 🧪 Potion to Revive!", show_alert=True)
+        if raider["dead"]:
+            return await query.answer("💀 You died in this raid and cannot attack! (Use 🧪 Revive Potion if unused)", show_alert=True)
         cd = BOSS_CD.get((cid, uid), 0)
         if now < cd: return await query.answer(f"⏳ Cooldown: {int(cd - now)}s!", show_alert=True)
 
-        un = raider["name"]
         if act == "guard":
             BOSS_CD[(cid, uid)] = now + 12; raider["guard"] = True; raider["hp"] = min(max_rhp, raider["hp"] + 25)
-            boss["combo"] = min(10, boss["combo"] + 2); boss["last_log"] = f"🛡️ {un} guarded (+25 Raid HP, Combo +{boss['combo']*5}%)!"
+            boss["combo"] = min(11, boss["combo"] + 2); boss["last_log"] = f"🛡️ {un} raised Guard (+25 HP, Combo +{boss['combo'] * 4}%)!"
             txt, kb = _boss_view(boss)
             try: await query.message.edit_text(txt, reply_markup=kb, parse_mode="HTML")
             except TelegramBadRequest: pass
             return await query.answer(f"🛡️ Guarded! HP: {raider['hp']}/{max_rhp}")
 
+        # Hardcore Damage + Armor Mitigation + Penetration + Crit Math
         is_b = act == "burst"
-        base = random.randint(115, 185) if is_b else random.randint(45, 85)
+        raw = random.randint(135, 210) if is_b else random.randint(55, 95)
         gb = 95 if inv.get("demon_blade") else (55 if inv.get("katana") else 0)
-        dmg = int((base + gb) * (1 + stars * 0.03 + boss["combo"] * 0.05))
-        note = ""
+        pen = (0.25 if inv.get("demon_blade") else (0.10 if inv.get("katana") else 0.0)) + (0.45 if is_b else 0.0)
+        hp_pct = boss["hp"] / max(1, boss["max"])
+        phase_def = boss["def"] + (0.12 if hp_pct <= 0.30 else (0.06 if hp_pct <= 0.65 else 0.0))
+        eff_def = max(0.0, phase_def * (1.0 - min(0.95, pen)))
+        crit = random.random() < (0.15 + stars * 0.01)
+        mult = (1.0 + stars * 0.03 + boss["combo"] * 0.04) * (1.65 if crit else 1.0)
+        dmg = int((raw + gb) * mult * (1.0 - eff_def))
+
+        note = " 💥CRIT!" if crit else ""
         if boss["state"] == "shield":
-            if is_b or inv.get("demon_blade"): boss["state"] = None; note = " [💥SHIELD BROKEN]"
-            else: dmg = max(15, dmg // 3); note = " [🛡️Blocked 66%]"
+            if is_b or inv.get("demon_blade"): boss["state"] = None; note += " [SHIELD SHATTERED]"
+            else: dmg = max(15, dmg // 3); note += " [Shielded -66%]"
         elif boss["state"] == "dodge":
-            if is_b: boss["state"] = None; note = " [💥PIERCED]"
-            elif random.random() < 0.45: dmg = 0; note = " [👁️DODGED]"
+            if is_b: boss["state"] = None; note += " [VEIL PIERCED]"
+            elif random.random() < 0.45: dmg = 0; note = " [DODGED]"
         elif boss["state"] == "reflect":
             boss["state"] = None
-            ret = 15 if raider["guard"] else 40; raider["hp"] = max(0, raider["hp"] - ret); note = f" [🩸Reflected -{ret} HP]"
+            ret = int((55 if not raider["guard"] else 15) * (0.70 if inv.get("armor") else 1.0))
+            raider["hp"] = max(0, raider["hp"] - ret); raider["burn"] = 2
+            note += f" [Reflected -{ret} HP + 🔥Burn]"
 
-        boss["hp"] = max(0, boss["hp"] - dmg); boss["combo"] = min(10, boss["combo"] + 1)
+        boss["hp"] = max(0, boss["hp"] - dmg); boss["combo"] = min(11, boss["combo"] + 1)
         boss["dmg_log"][uid] = (un, boss["dmg_log"].get(uid, (un, 0))[1] + dmg)
         BOSS_CD[(cid, uid)] = now + (20 if is_b else 8)
-        boss["rage"] = min(100, boss["rage"] + (25 if boss["hp"] / boss["max"] <= 0.30 else 15))
-        skill_msg = ""
+        boss["rage"] = min(100, boss["rage"] + (28 if hp_pct <= 0.30 else 18))
 
+        if raider["burn"] > 0 and raider["hp"] > 0:
+            raider["burn"] -= 1; raider["hp"] = max(0, raider["hp"] - 12); note += " [🔥-12]"
+
+        event_line = f"{un} dealt {dmg} DMG!{note} (HP {raider['hp']}/{max_rhp})"
         if boss["hp"] > 0 and boss["rage"] >= 100:
-            boss["rage"] = 0; ult_d = 50 if boss["hp"] / boss["max"] <= 0.30 else 38
-            ko_cnt = 0
-            for r in boss["raiders"].values():
-                if r["ko_until"] <= now:
-                    hit = max(8, ult_d // 3) if r["guard"] else ult_d
-                    r["guard"] = False; r["hp"] = max(0, r["hp"] - hit)
-                    if r["hp"] == 0: r["ko_until"] = now + 60; ko_cnt += 1
-            skill_msg = f" | {BOSS_ROSTER[boss['name']]['ult']} (-{ult_d} HP, {ko_cnt} KO!)"
-        elif boss["hp"] > 0 and random.random() < 0.32:
+            boss["rage"] = 0
+            base_ult = 85 if hp_pct <= 0.30 else 65
+            # Direct fatal/dodge check on the attacker + AoE on party
+            atk_hit = int((base_ult * (0.30 if raider["guard"] else 1.0)) * (0.70 if inv.get("armor") else 1.0))
+            raider["guard"] = False; raider["hp"] = max(0, raider["hp"] - atk_hit)
+            for rid, rr in boss["raiders"].items():
+                if rid != uid and not rr["dead"]:
+                    r_inv = await get_inventory(rid)
+                    splash = int((35 * (0.30 if rr["guard"] else 1.0)) * (0.70 if r_inv.get("armor") else 1.0))
+                    rr["guard"] = False; rr["hp"] = max(0, rr["hp"] - splash)
+                    if rr["hp"] == 0: rr["dead"] = True
+            if raider["hp"] == 0:
+                raider["dead"] = True
+                event_line = BOSS_ROSTER[boss["name"]]["kill_line"].format(n=un)
+            else:
+                event_line = f"{BOSS_ROSTER[boss['name']]['ult']} hit {un} for {atk_hit} HP! ({raider['hp']}/{max_rhp})"
+        elif boss["hp"] > 0 and random.random() < 0.34:
             sn, st = random.choice(BOSS_ROSTER[boss["name"]]["skills"])
-            if st == "stun" and not raider["guard"]: BOSS_CD[(cid, uid)] += 8; skill_msg = f" | ⚡ {sn} (+8s)"
-            elif st == "heal": h = 220; boss["hp"] = min(boss["max"], boss["hp"] + h); skill_msg = f" | 🩸 {sn} (+{h} HP)"
-            else: boss["state"] = st; skill_msg = f" | 🌀 {sn}"
-        if raider["hp"] == 0 and raider["ko_until"] <= now:
-            raider["ko_until"] = now + 60; skill_msg += " [💀YOU FELL!]"
+            if st == "stun" and not raider["guard"]:
+                BOSS_CD[(cid, uid)] += 10; boss["combo"] = max(0, boss["combo"] - 2); event_line += f" | ⚡ {sn} (+10s)"
+            elif st == "heal":
+                drain = 25 if not raider["guard"] else 8
+                raider["hp"] = max(0, raider["hp"] - drain); heal = drain * 12
+                boss["hp"] = min(boss["max"], boss["hp"] + heal); event_line += f" | 🩸 {sn} (-{drain} HP, +{heal} Boss)"
+            else:
+                boss["state"] = st; event_line += f" | 🌀 {sn}"
+
+        if raider["hp"] == 0 and not raider["dead"]:
+            raider["dead"] = True
+            event_line = f"💀 {un} collapsed from wounds and can no longer attack!"
+
+        # Check total party wipe
+        if boss["hp"] > 0 and boss["raiders"] and all(r["dead"] for r in boss["raiders"].values()):
+            ACTIVE_BOSS.pop(cid, None)
+            await query.message.edit_text(
+                f"💀 <b>TOTAL PARTY WIPE!</b>\n\n<blockquote>{html.escape(event_line)}</blockquote>\n\n"
+                f"👹 <b>{html.escape(boss['name'])}</b> slayed all raiders and vanished with <code>0</code> loot!",
+                parse_mode="HTML",
+            )
+            return await query.answer("💀 Party Wiped!", show_alert=True)
 
         if boss["hp"] == 0:
             ACTIVE_BOSS.pop(cid, None)
@@ -881,11 +958,11 @@ async def games_cb(query: CallbackQuery):
             await query.message.edit_text(f"🏆 <b>{html.escape(boss['name'].upper())} SLAIN!</b>\n👑 <b>MVP:</b> {html.escape(mvp_n)} (<code>{mvp_d:,} DMG</code>, <code>+350 💎</code>)\n⚔️ <b>Final Blow:</b> {html.escape(un)} (<code>+220 💎</code>){drop}", parse_mode="HTML")
             return await query.answer("🏆 BOSS SLAIN!")
 
-        boss["last_log"] = f"{un}: {dmg} DMG! (HP {raider['hp']}/{max_rhp}){note}{skill_msg}"
+        boss["last_log"] = event_line
         txt, kb = _boss_view(boss)
         try: await query.message.edit_text(txt, reply_markup=kb, parse_mode="HTML")
         except TelegramBadRequest: pass
-        return await query.answer(f"💥 {dmg} DMG! | Raid HP: {raider['hp']}/{max_rhp}")
+        return await query.answer("💀 You died!" if raider["dead"] else f"💥 {dmg} DMG! | HP: {raider['hp']}/{max_rhp}", show_alert=raider["dead"])
 
     if d.startswith("lg_rps_"):
         _, _, os_s, bs, up = d.split("_"); oid, bet = int(os_s), int(bs)
@@ -895,7 +972,7 @@ async def games_cb(query: CallbackQuery):
         elif win:
             gain = bet if bet else (20 if _free_mini_reward(uid) else 0)
             if gain: await update_user_stats(uid, gems=gain)
-            res = f"🎉 <b>You win!</b>" + (f" <code>+{gain:,} 💎</code>" if gain else " (<i>Daily free cap reached</i>)")
+            res = "🎉 <b>You win!</b>" + (f" <code>+{gain:,} 💎</code>" if gain else " (<i>Daily free cap reached</i>)")
         else:
             if bet: await update_user_stats(uid, gems=-bet)
             res = "💓 <b>Ruka wins!</b>" + (f" <code>-{bet:,} 💎</code>" if bet else "")
@@ -929,7 +1006,7 @@ async def games_cb(query: CallbackQuery):
 
 
 # ==============================================================================
-# 7. ANTI-SPAM CHAT XP LISTENER (60s CD, >=8 chars, Daily Cap, Real Users Only)
+# 7. ANTI-SPAM CHAT XP LISTENER
 # ==============================================================================
 @router.message(F.chat.type.in_({"group", "supergroup"}), F.text, ~F.text.startswith(("/", "!")))
 async def xp_listener(message: Message):
@@ -939,16 +1016,14 @@ async def xp_listener(message: Message):
         NAME_CACHE[u.id] = u.full_name or u.first_name
         now, today = time.time(), _today()
         if now - XP_CD.get(u.id, 0) >= 60 and LAST_TXT.get(u.id) != txt.lower():
-            LAST_TXT[u.id] = txt.lower()
-            XP_CD[u.id] = now
+            LAST_TXT[u.id] = txt.lower(); XP_CD[u.id] = now
             cd = CHAT_DAY.get(u.id, [today, 0, 0])
             if cd[0] != today: cd = [today, 0, 0]
             if cd[1] < 150 or cd[2] < 75:
                 xp_g = (random.randint(3, 6) * (2 if XP_BOOST.get(u.id, 0) > now else 1)) if cd[1] < 150 else 0
                 gm_g = random.randint(1, 2) if cd[2] < 75 else 0
                 cd[1] += xp_g; cd[2] += gm_g; CHAT_DAY[u.id] = cd
-                old_xp = (await get_user_stats(u.id))["xp"]
-                old_rk = get_rank(old_xp)
+                old_xp = (await get_user_stats(u.id))["xp"]; old_rk = get_rank(old_xp)
                 await update_user_stats(u.id, gems=gm_g, xp=xp_g)
                 new_rk = get_rank(old_xp + xp_g)
                 if new_rk != old_rk:
