@@ -3,6 +3,7 @@ import html
 import json
 import time
 import asyncio
+from io import BytesIO
 from datetime import datetime, timezone
 
 from aiogram import Router, F
@@ -23,6 +24,7 @@ router = Router()
 
 _PENDING_RESTORES: dict[str, dict] = {}
 _KEEPALIVE_TASK: asyncio.Task | None = None
+_AUTOBACKUP_TASK: asyncio.Task | None = None
 
 
 def _is_owner(uid: int | None) -> bool:
@@ -83,85 +85,107 @@ async def _keepalive_loop():
             pass
 
 
-# ==============================================================================
-# 1. /backup (Sends to Log Channel + Where Command Was Sent, Then Confirms)
-# ==============================================================================
-async def _run_backup(message: Message):
-    msg = await message.reply("⏳ <i>Waking database &amp; exporting backup...</i>", parse_mode="HTML")
-    t0 = time.time()
-    try:
-        pool = await _acquire_awake(msg)
-        backup_data: dict = {}
-        table_counts: list[tuple[str, int]] = []
-        total_rows = 0
-
-        async with pool.acquire() as conn:
-            tables = await conn.fetch(
-                "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename"
+async def _autobackup_loop(bot, interval_sec: int):
+    while True:
+        await asyncio.sleep(interval_sec)
+        if not CONFIG.LOGS_CHANNEL:
+            continue
+        try:
+            raw, fname, t_cnt, rows_tot, elapsed = await _export_json(force_gz=True)
+            cap = (
+                f"🤖 <b>Scheduled Auto-Backup</b>\n"
+                f"• <b>Tables:</b> <code>{t_cnt}</code> • <b>Rows:</b> <code>{rows_tot:,}</code>\n"
+                f"• <b>Size:</b> <code>{_fmt_bytes(len(raw))}</code> • <b>Time:</b> <code>{elapsed}s</code>"
             )
-            for t in tables:
-                tname = t["tablename"]
-                rows = await conn.fetch(f'SELECT * FROM "{tname}"')
-                clean_rows = []
-                for r in rows:
-                    item = {}
-                    for k, v in dict(r).items():
-                        if isinstance(v, (int, float, bool, str, type(None))):
-                            item[k] = v
-                        elif isinstance(v, datetime):
-                            item[k] = v.isoformat()
-                        else:
-                            item[k] = str(v)
-                    clean_rows.append(item)
-                backup_data[tname] = clean_rows
-                cnt = len(clean_rows)
-                table_counts.append((tname, cnt))
-                total_rows += cnt
-
-        raw = json.dumps(backup_data, indent=2, ensure_ascii=False).encode("utf-8")
-        fname = f"ruka_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.json"
-        if len(raw) > 45 * 1024 * 1024:
-            raw = gzip.compress(raw)
-            fname += ".gz"
-
-        elapsed = round(time.time() - t0, 2)
-        size_str = _fmt_bytes(len(raw))
-        cap = (
-            f"📦 <b>Ruka Database Backup</b>\n"
-            f"• <b>Tables:</b> <code>{len(table_counts)}</code> • <b>Rows:</b> <code>{total_rows:,}</code>\n"
-            f"• <b>Size:</b> <code>{size_str}</code> • <b>Time:</b> <code>{elapsed}s</code>\n"
-            f"• <b>Triggered by:</b> {html.escape(message.from_user.full_name)}"
-        )
-
-        log_status = "Not configured"
-        if CONFIG.LOGS_CHANNEL:
-            try:
-                await message.bot.send_document(
-                    CONFIG.LOGS_CHANNEL,
-                    document=BufferedInputFile(raw, filename=fname),
-                    caption=cap,
-                    parse_mode="HTML",
-                )
-                log_status = f"✅ Sent to Log Channel (<code>{CONFIG.LOGS_CHANNEL}</code>)"
-            except Exception as e:
-                log_status = f"⚠️ Log Channel failed (<code>{html.escape(str(e))}</code>)"
-
-        if message.chat.id != CONFIG.LOGS_CHANNEL:
-            await message.reply_document(
+            await bot.send_document(
+                CONFIG.LOGS_CHANNEL,
                 document=BufferedInputFile(raw, filename=fname),
                 caption=cap,
                 parse_mode="HTML",
             )
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+
+
+async def _export_json(only_table: str = None, force_gz: bool = False, status_msg: Message = None) -> tuple[bytes, str, int, int, float]:
+    t0 = time.time()
+    pool = await _acquire_awake(status_msg)
+    backup_data: dict = {}
+    total_rows = 0
+
+    async with pool.acquire() as conn:
+        tables = [
+            t["tablename"]
+            for t in await conn.fetch("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")
+        ]
+        if only_table:
+            if only_table not in tables:
+                raise ValueError(f"Table '{only_table}' not found")
+            tables = [only_table]
+
+        for tname in tables:
+            rows = await conn.fetch(f'SELECT * FROM "{tname}"')
+            clean_rows = []
+            for r in rows:
+                item = {}
+                for k, v in dict(r).items():
+                    if isinstance(v, (int, float, bool, str, type(None))):
+                        item[k] = v
+                    elif isinstance(v, datetime):
+                        item[k] = v.isoformat()
+                    else:
+                        item[k] = str(v)
+                clean_rows.append(item)
+            backup_data[tname] = clean_rows
+            total_rows += len(clean_rows)
+
+    raw = json.dumps(backup_data, indent=2, ensure_ascii=False).encode("utf-8")
+    tag = f"_{only_table}" if only_table else ""
+    fname = f"ruka_backup{tag}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.json"
+    if force_gz or len(raw) > 45 * 1024 * 1024:
+        raw = gzip.compress(raw)
+        fname += ".gz"
+
+    return raw, fname, len(tables), total_rows, round(time.time() - t0, 2)
+
+
+# ==============================================================================
+# 1. /backup (Sends File ONLY to LOGS_CHANNEL, Confirms Here)
+# ==============================================================================
+async def _run_backup(message: Message, actor=None, only_table: str = None, force_gz: bool = False):
+    if not CONFIG.LOGS_CHANNEL:
+        return await message.reply("❌ <code>LOGS_CHANNEL</code> is not configured in your environment variables!", parse_mode="HTML")
+
+    who = actor or message.from_user
+    msg = await message.reply("⏳ <i>Waking database &amp; exporting backup...</i>", parse_mode="HTML")
+    try:
+        raw, fname, t_cnt, total_rows, elapsed = await _export_json(only_table=only_table, force_gz=force_gz, status_msg=msg)
+        size_str = _fmt_bytes(len(raw))
+        cap = (
+            f"📦 <b>Ruka Database Backup</b>\n"
+            f"• <b>Tables:</b> <code>{t_cnt}</code> • <b>Rows:</b> <code>{total_rows:,}</code>\n"
+            f"• <b>Size:</b> <code>{size_str}</code> • <b>Time:</b> <code>{elapsed}s</code>\n"
+            f"• <b>Triggered by:</b> {html.escape(who.full_name)}"
+        )
+
+        await message.bot.send_document(
+            CONFIG.LOGS_CHANNEL,
+            document=BufferedInputFile(raw, filename=fname),
+            caption=cap,
+            parse_mode="HTML",
+        )
 
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="📊 DB Info", callback_data="db_info", style="primary"),
             InlineKeyboardButton(text="🔄 Backup Again", callback_data="db_rebackup", style="success"),
         ]])
         await msg.edit_text(
-            f"✅ <b>Backup Done!</b>\n"
+            f"✅ <b>Backup Complete!</b>\n"
+            f"• <b>Delivered To:</b> Log Channel (<code>{CONFIG.LOGS_CHANNEL}</code>)\n"
             f"• <b>File:</b> <code>{fname}</code> (<code>{size_str}</code>)\n"
-            f"• <b>Data:</b> <code>{len(table_counts)}</code> tables, <code>{total_rows:,}</code> rows\n"
-            f"• <b>Log Channel:</b> {log_status}",
+            f"• <b>Exported:</b> <code>{t_cnt}</code> tables, <code>{total_rows:,}</code> rows in <code>{elapsed}s</code>",
             reply_markup=kb,
             parse_mode="HTML",
         )
@@ -173,7 +197,33 @@ async def _run_backup(message: Message):
 async def backup_postgres(message: Message):
     if not _is_owner(message.from_user.id):
         return await message.reply("💢 Owner only!", parse_mode="HTML")
-    await _run_backup(message)
+    args = message.text.split()[1:]
+    force_gz = any(a.lower() in ("gz", "gzip", "-gz") for a in args)
+    only_tbl = next((a for a in args if a.lower() not in ("gz", "gzip", "-gz")), None)
+    await _run_backup(message, only_table=only_tbl, force_gz=force_gz)
+
+
+@router.message(Command("autobackup", prefix="/!"))
+async def autobackup_cmd(message: Message):
+    global _AUTOBACKUP_TASK
+    if not _is_owner(message.from_user.id):
+        return await message.reply("💢 Owner only!", parse_mode="HTML")
+    p = message.text.split()
+    arg = p[1].lower() if len(p) > 1 else ""
+    if arg in ("daily", "24h", "on", "12h"):
+        sec = 43200 if arg == "12h" else 86400
+        if _AUTOBACKUP_TASK and not _AUTOBACKUP_TASK.done():
+            _AUTOBACKUP_TASK.cancel()
+        _AUTOBACKUP_TASK = asyncio.create_task(_autobackup_loop(message.bot, sec))
+        await db_mod.set_bot_config("autobackup_sec", str(sec))
+        return await message.reply(f"🤖 <b>Auto-Backup ON:</b> Every <code>{sec // 3600}h</code> to Log Channel (<code>.json.gz</code>)!", parse_mode="HTML")
+    if arg == "off":
+        if _AUTOBACKUP_TASK and not _AUTOBACKUP_TASK.done():
+            _AUTOBACKUP_TASK.cancel()
+        await db_mod.set_bot_config("autobackup_sec", None)
+        return await message.reply("🔕 <b>Auto-Backup OFF</b>.", parse_mode="HTML")
+    state = "ON" if (_AUTOBACKUP_TASK and not _AUTOBACKUP_TASK.done()) else "OFF"
+    await message.reply(f"🤖 Auto-Backup is <b>{state}</b>. Usage: <code>/autobackup daily | 12h | off</code>", parse_mode="HTML")
 
 
 # ==============================================================================
@@ -190,7 +240,6 @@ async def restore_postgres(message: Message):
     msg = await message.reply("⏳ <i>Downloading &amp; validating backup...</i>", parse_mode="HTML")
     try:
         f = await message.bot.get_file(doc.file_id)
-        from io import BytesIO
         buf = BytesIO()
         await message.bot.download_file(f.file_path, buf)
         raw = buf.getvalue()
@@ -200,8 +249,7 @@ async def restore_postgres(message: Message):
         if not isinstance(data, dict):
             raise ValueError("Invalid backup JSON structure")
 
-        summary = []
-        total = 0
+        summary, total = [], 0
         for tname, rows in data.items():
             if not tname.startswith("_") and isinstance(rows, list):
                 summary.append(f"• <code>{html.escape(tname)}</code>: <code>{len(rows):,}</code> rows")
@@ -216,7 +264,7 @@ async def restore_postgres(message: Message):
         await msg.edit_text(
             f"📦 <b>Backup Preview</b> (<code>{total:,}</code> total rows)\n\n"
             f"<blockquote expandable>{chr(10).join(summary) or 'No tables'}</blockquote>\n\n"
-            f"<i>Merge mode inserts missing records safely (<code>ON CONFLICT DO NOTHING</code>).</i>",
+            f"<i>Inserts missing rows safely (<code>ON CONFLICT DO NOTHING</code>).</i>",
             reply_markup=kb,
             parse_mode="HTML",
         )
@@ -234,11 +282,13 @@ async def _build_db_info() -> str:
     async with pool.acquire() as c:
         ver = (await c.fetchval("SELECT version()")).split(",")[0]
         pretty_sz = await c.fetchval("SELECT pg_size_pretty(pg_database_size(current_database()))")
-        tables = await c.fetch(
-            "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename"
+        hit_ratio = await c.fetchval(
+            "SELECT COALESCE(ROUND(100.0 * blks_hit / NULLIF(blks_hit + blks_read, 0), 1), 100.0) "
+            "FROM pg_stat_database WHERE datname = current_database()"
         )
-        t_lines = []
-        total_rows = 0
+        dead_tot = await c.fetchval("SELECT COALESCE(SUM(n_dead_tup), 0) FROM pg_stat_user_tables")
+        tables = await c.fetch("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")
+        t_lines, total_rows = [], 0
         for t in tables:
             tn = t["tablename"]
             cnt = await c.fetchval(f'SELECT COUNT(*) FROM "{tn}"')
@@ -246,13 +296,14 @@ async def _build_db_info() -> str:
             total_rows += cnt
             t_lines.append(f"• <code>{tn}</code>: <code>{cnt:,}</code> rows (<i>{sz}</i>)")
 
-    ka_state = "ON 💓 (4m ping)" if (_KEEPALIVE_TASK and not _KEEPALIVE_TASK.done()) else "OFF 🌙 (Sleeps when idle)"
+    ka_state = "ON 💓 (4m)" if (_KEEPALIVE_TASK and not _KEEPALIVE_TASK.done()) else "OFF 🌙"
+    ab_state = "ON 🤖" if (_AUTOBACKUP_TASK and not _AUTOBACKUP_TASK.done()) else "OFF"
     return (
         f"🗄️ <b>PostgreSQL Telemetry</b>\n\n"
         f"• <b>Engine:</b> <code>{html.escape(ver)}</code>\n"
-        f"• <b>Wake Ping:</b> <code>{wake_ms}ms</code> • <b>Size:</b> <code>{pretty_sz}</code>\n"
-        f"• <b>Total Rows:</b> <code>{total_rows:,}</code> across <code>{len(tables)}</code> tables\n"
-        f"• <b>Keep-Alive:</b> <code>{ka_state}</code>\n\n"
+        f"• <b>Ping:</b> <code>{wake_ms}ms</code> • <b>Size:</b> <code>{pretty_sz}</code> • <b>Cache Hit:</b> <code>{hit_ratio}%</code>\n"
+        f"• <b>Total Rows:</b> <code>{total_rows:,}</code> across <code>{len(tables)}</code> tables (<i>Dead tuples: {dead_tot:,}</i>)\n"
+        f"• <b>Keep-Alive:</b> <code>{ka_state}</code> • <b>Auto-Backup:</b> <code>{ab_state}</code>\n\n"
         f"<blockquote expandable>{chr(10).join(t_lines)}</blockquote>"
     )
 
@@ -269,8 +320,7 @@ async def db_tools(message: Message):
         t0 = time.time()
         try:
             await _acquire_awake(msg)
-            ms = round((time.time() - t0) * 1000, 1)
-            return await msg.edit_text(f"✅ <b>Database is Awake!</b> Response: <code>{ms}ms</code>", parse_mode="HTML")
+            return await msg.edit_text(f"✅ <b>Database is Awake!</b> Response: <code>{round((time.time() - t0) * 1000, 1)}ms</code>", parse_mode="HTML")
         except Exception as e:
             return await msg.edit_text(f"❌ <b>DB Wake Failed:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
@@ -280,23 +330,36 @@ async def db_tools(message: Message):
         if arg == "on":
             if _KEEPALIVE_TASK is None or _KEEPALIVE_TASK.done():
                 _KEEPALIVE_TASK = asyncio.create_task(_keepalive_loop())
-            return await message.reply("💓 <b>DB Keep-Alive ON</b> (pings every 4m—remember to turn OFF when idle to save free-tier hours!).", parse_mode="HTML")
+            return await message.reply("💓 <b>DB Keep-Alive ON</b> (4m ping—turn OFF when idle to save free-tier hours!).", parse_mode="HTML")
         if arg == "off":
             if _KEEPALIVE_TASK and not _KEEPALIVE_TASK.done():
                 _KEEPALIVE_TASK.cancel()
-            return await message.reply("🌙 <b>DB Keep-Alive OFF</b> — DB can sleep normally when idle.", parse_mode="HTML")
+            return await message.reply("🌙 <b>DB Keep-Alive OFF</b> — DB can sleep when idle.", parse_mode="HTML")
         state = "ON" if (_KEEPALIVE_TASK and not _KEEPALIVE_TASK.done()) else "OFF"
-        return await message.reply(f"🗄️ DB Keep-Alive is currently <b>{state}</b>. Usage: <code>/dbkeepalive on|off</code>", parse_mode="HTML")
+        return await message.reply(f"🗄️ DB Keep-Alive is <b>{state}</b>. Usage: <code>/dbkeepalive on|off</code>", parse_mode="HTML")
 
     if cmd == "vacuum":
-        msg = await message.reply("🧹 <i>Waking DB &amp; cleaning stale cache...</i>", parse_mode="HTML")
+        msg = await message.reply("🧹 <i>Waking DB &amp; running maintenance...</i>", parse_mode="HTML")
         try:
             pool = await _acquire_awake(msg)
-            cutoff = time.time() - (90 * 86400)
+            now = time.time()
             async with pool.acquire() as c:
-                res = await c.execute("DELETE FROM username_cache WHERE updated_at < $1", cutoff)
-                await c.execute("ANALYZE")
-            return await msg.edit_text(f"🧹 <b>DB Maintenance Complete!</b>\n• Stale usernames: <code>{res}</code>\n• <code>ANALYZE</code>: ✅", parse_mode="HTML")
+                r1 = await c.execute("DELETE FROM username_cache WHERE updated_at < $1", now - 90 * 86400)
+                r2 = await c.execute("DELETE FROM afk_users WHERE since < $1", now - 30 * 86400)
+                r3 = await c.execute("DELETE FROM user_stats WHERE user_id <= 0 OR user_id IN (777000,1087968824,136817688)")
+                try:
+                    await c.execute("VACUUM ANALYZE")
+                    v_mode = "VACUUM ANALYZE ✅"
+                except Exception:
+                    await c.execute("ANALYZE")
+                    v_mode = "ANALYZE ✅"
+            return await msg.edit_text(
+                f"🧹 <b>DB Maintenance Complete!</b>\n"
+                f"• Stale usernames: <code>{r1}</code>\n"
+                f"• Stale AFKs: <code>{r2}</code> • Fake IDs: <code>{r3}</code>\n"
+                f"• Optimizer: <code>{v_mode}</code>",
+                parse_mode="HTML",
+            )
         except Exception as e:
             return await msg.edit_text(f"❌ <code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
@@ -304,7 +367,7 @@ async def db_tools(message: Message):
     try:
         txt = await _build_db_info()
         kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📦 Run Backup", callback_data="db_rebackup", style="success"),
+            InlineKeyboardButton(text="📦 Backup to Logs", callback_data="db_rebackup", style="success"),
             InlineKeyboardButton(text="🔄 Refresh", callback_data="db_info", style="primary"),
         ]])
         await msg.edit_text(txt, reply_markup=kb, parse_mode="HTML")
@@ -332,8 +395,8 @@ async def db_callbacks(query: CallbackQuery):
         return await query.answer("🔄 Refreshed!")
 
     if d == "db_rebackup":
-        await query.answer("📦 Starting backup...")
-        return await _run_backup(query.message)
+        await query.answer("📦 Exporting to Log Channel...")
+        return await _run_backup(query.message, actor=query.from_user)
 
     if d.startswith("db_rest_"):
         _, _, act, rid = d.split("_", 3)
