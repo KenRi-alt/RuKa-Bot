@@ -1,20 +1,45 @@
-import html, time, random, hashlib
+import html
+import time
+import random
+import hashlib
 from io import BytesIO
 from collections import OrderedDict
 from datetime import datetime, timezone
+
 import aiohttp
 from aiogram import Router, F
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    BufferedInputFile,
+)
+
 from RUKA.utils.db import (
-    get_pool, set_marriage, get_marriage_info, get_partner, remove_marriage,
-    add_relation, remove_relation, runaway_family, get_family,
-    set_profile, get_profile, get_user_stats, update_user_stats,
-    get_inventory, add_inventory_item, get_user_display_name, is_real_user,
+    get_pool,
+    is_real_user,
+    get_user_display_name,
+    set_marriage,
+    get_marriage_info,
+    get_partner,
+    remove_marriage,
+    add_relation,
+    remove_relation,
+    runaway_family,
+    get_family,
+    set_profile,
+    get_profile,
+    get_user_stats,
+    update_user_stats,
+    get_inventory,
+    add_inventory_item,
 )
 from RUKA.utils.image_gen import generate_family_tree
 
 router = Router()
+
 ROB_CD: dict[int, float] = {}
 KILL_CD: dict[int, float] = {}
 _GIF_POOL: dict[str, list[str]] = {}
@@ -34,7 +59,7 @@ NAME_CACHE = _NameCache()
 async def _session() -> aiohttp.ClientSession:
     global _HTTP
     if _HTTP is None or _HTTP.closed:
-        _HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
+        _HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
     return _HTTP
 
 
@@ -42,21 +67,21 @@ async def _get_gif(ep: str) -> str | None:
     pool = _GIF_POOL.get(ep)
     if pool and len(pool) >= 5:
         return random.choice(pool)
+    s = await _session()
     for url_api, kind in (
         (f"https://api.waifu.pics/sfw/{ep}", "wp"),
         (f"https://nekos.best/api/v2/{ep}", "nb"),
         (f"https://api.otakugifs.xyz/gif?reaction={ep}", "og"),
     ):
         try:
-            s = await _session()
             async with s.get(url_api, timeout=aiohttp.ClientTimeout(total=4)) as r:
                 if r.status == 200:
                     d = await r.json()
                     u = d.get("url") if kind in ("wp", "og") else (d["results"][0].get("url") if d.get("results") else None)
                     if u:
-                        _GIF_POOL.setdefault(ep, [])
-                        if u not in _GIF_POOL[ep]:
-                            _GIF_POOL[ep] = (_GIF_POOL[ep] + [u])[-10:]
+                        cur = _GIF_POOL.setdefault(ep, [])
+                        if u not in cur:
+                            _GIF_POOL[ep] = (cur + [u])[-10:]
                         return u
         except Exception:
             continue
@@ -68,14 +93,20 @@ async def _get_pfp(bot, uid: int) -> BytesIO | None:
         ph = await bot.get_user_profile_photos(uid, limit=1)
         if ph.total_count > 0:
             f = await bot.get_file(ph.photos[0][-1].file_id)
-            b = BytesIO(); await bot.download_file(f.file_path, b); b.seek(0); return b
+            b = BytesIO()
+            await bot.download_file(f.file_path, b)
+            b.seek(0)
+            return b
     except Exception:
         pass
     try:
         ch = await bot.get_chat(uid)
         if ch.photo and ch.photo.big_file_id:
             f = await bot.get_file(ch.photo.big_file_id)
-            b = BytesIO(); await bot.download_file(f.file_path, b); b.seek(0); return b
+            b = BytesIO()
+            await bot.download_file(f.file_path, b)
+            b.seek(0)
+            return b
     except Exception:
         pass
     return None
@@ -124,12 +155,12 @@ async def _clear_heir_if(uid: int, target_id: int = None):
             await c.execute("UPDATE user_stats SET heir_id=NULL WHERE user_id=$1", uid)
 
 
-async def _send_gif_or_text(message: Message, url: str | None, cap: str, kb: InlineKeyboardMarkup = None):
+async def _send_gif_or_text(target_msg: Message, url: str | None, cap: str, kb: InlineKeyboardMarkup = None):
     if url:
         try:
             if url.lower().endswith(".gif"):
-                return await message.reply_animation(url, caption=cap, reply_markup=kb, parse_mode="HTML")
-            return await message.reply_photo(url, caption=cap, reply_markup=kb, parse_mode="HTML")
+                return await target_msg.reply_animation(url, caption=cap, reply_markup=kb, parse_mode="HTML")
+            return await target_msg.reply_photo(url, caption=cap, reply_markup=kb, parse_mode="HTML")
         except Exception:
             try:
                 s = await _session()
@@ -137,11 +168,11 @@ async def _send_gif_or_text(message: Message, url: str | None, cap: str, kb: Inl
                     if r.status == 200:
                         raw = await r.read()
                         if url.lower().endswith(".gif"):
-                            return await message.reply_animation(BufferedInputFile(raw, filename="react.gif"), caption=cap, reply_markup=kb, parse_mode="HTML")
-                        return await message.reply_photo(BufferedInputFile(raw, filename="react.jpg"), caption=cap, reply_markup=kb, parse_mode="HTML")
+                            return await target_msg.reply_animation(BufferedInputFile(raw, filename="react.gif"), caption=cap, reply_markup=kb, parse_mode="HTML")
+                        return await target_msg.reply_photo(BufferedInputFile(raw, filename="react.jpg"), caption=cap, reply_markup=kb, parse_mode="HTML")
             except Exception:
                 pass
-    return await message.reply(cap, reply_markup=kb, parse_mode="HTML")
+    return await target_msg.reply(cap, reply_markup=kb, parse_mode="HTML")
 
 
 # ==============================================================================
@@ -157,7 +188,7 @@ GIF_REACTIONS = {
     "wink": ("wink", "😉 {u1} winks at {u2}!", "😉 {u1} gives a playful wink~", None),
     "cringe": ("cringe", "😬 {u1} cringes at {u2}...", "😬 {u1} is cringing hard...", None),
     "bite": ("bite", "🧛 {u1} bites {u2}!", "🧛 {u1} looks hungry...", "🧛 Bite Back"),
-    "bonk": ("bonk", "🔨 <b>BONK!</b> {u1} bonks {u2}!", "🔨 <b>BONK!</b> {u1} bonks themselves!", "🔨 Bonk Back"),
+    "bonk": ("bonk", "🔨 <b>BONK!</b> {u1} bonks {u2}!", "🔨 {u1} bonks themselves!", "🔨 Bonk Back"),
     "blush": ("blush", "😳 {u1} is blushing because of {u2}!", "😳 {u1} is blushing~", None),
     "cry": ("cry", "😭 {u1} is crying on {u2}'s shoulder...", "😭 {u1} is crying...", None),
     "dance": ("dance", "💃 {u1} dances with {u2}!", "💃 {u1} is vibing &amp; dancing!", None),
@@ -179,10 +210,9 @@ async def gif_reaction_cmd(message: Message):
     cmd = _cmd(message)
     ep, tpl_t, tpl_s, ret_label = GIF_REACTIONS[cmd]
     u = message.from_user
-    if not u:
-        return
     NAME_CACHE[u.id] = u.full_name or u.first_name
     url = await _get_gif(ep)
+
     t = message.reply_to_message.from_user if message.reply_to_message and message.reply_to_message.from_user else None
     kb = None
     if t and t.id != u.id:
@@ -198,7 +228,7 @@ async def gif_reaction_cmd(message: Message):
 
 
 # ==============================================================================
-# 2. RPG /rob & /kill
+# 2. BALANCED RPG /rob & /kill
 # ==============================================================================
 @router.message(Command("rob", prefix="/!"), F.chat.type.in_({"group", "supergroup"}))
 async def rob_cmd(message: Message):
@@ -206,7 +236,7 @@ async def rob_cmd(message: Message):
         return await message.reply("🥷 Reply to someone's message to rob them!", parse_mode="HTML")
     u, t = message.from_user, message.reply_to_message.from_user
     if not is_real_user(t) or t.id == u.id:
-        return await message.reply("💢 You can't rob yourself, bots, or system accounts!", parse_mode="HTML")
+        return await message.reply("💢 You can only rob real group members!", parse_mode="HTML")
     if await _existing_rel(u.id, t.id):
         return await message.reply("💝 You can't rob your own Spouse or Family!", parse_mode="HTML")
 
@@ -215,7 +245,7 @@ async def rob_cmd(message: Message):
     if us["ko_until"] > now:
         return await message.reply(f"🏥 You're KO'd for <code>{int(us['ko_until'] - now)}s</code>!", parse_mode="HTML")
     if now - ROB_CD.get(u.id, 0) < 300:
-        return await message.reply(f"⏳ Wait <code>{int(300 - (now - ROB_CD[u.id]))}s</code> before robbing again.", parse_mode="HTML")
+        return await message.reply(f"⏳ Lay low! Wait <code>{int(300 - (now - ROB_CD[u.id]))}s</code> before robbing again.", parse_mode="HTML")
 
     ROB_CD[u.id] = now
     u_inv, t_inv = await get_inventory(u.id), await get_inventory(t.id)
@@ -225,19 +255,21 @@ async def rob_cmd(message: Message):
     u_m, t_m = _mention(u.id, u.first_name), _mention(t.id, t.first_name)
 
     if ts["gems"] < 25:
-        cap = f"💨 {u_m} checked {t_m}'s pockets... broke! (<i>Need ≥25 💎</i>)"
+        cap = f"💨 {u_m} checked {t_m}'s pockets... completely broke! (<i>Need ≥25 💎</i>)"
     elif random.random() < max(0.10, chance):
         stolen = random.randint(20, min(250, max(25, ts["gems"] // 4)))
-        await update_user_stats(t.id, gems=-stolen); await update_user_stats(u.id, gems=stolen)
+        await update_user_stats(t.id, gems=-stolen)
+        await update_user_stats(u.id, gems=stolen)
         cap = f"🥷 <b>HEIST SUCCESS!</b>\n{u_m} stole <code>{stolen:,} 💎</code> from {t_m}!" + (" <i>(Pierced Armor!)</i>" if t_inv.get("armor") else "")
-    elif u_inv.get("smoke_bomb", 0) > 0:
-        await add_inventory_item(u.id, "smoke_bomb", -1)
-        cap = f"💣 <b>ESCAPED!</b>\n{u_m} got caught robbing {t_m}, but used a <b>Smoke Bomb</b> (<code>0 💎</code> fine)!"
     else:
-        fine = min(35, us["gems"])
-        if fine > 0:
-            await update_user_stats(u.id, gems=-fine)
-        cap = f"🚔 <b>BUSTED!</b>\n{u_m} failed to rob {t_m} and paid <code>{fine} 💎</code> fine!"
+        if u_inv.get("smoke_bomb", 0) > 0:
+            await add_inventory_item(u.id, "smoke_bomb", -1)
+            cap = f"💣 <b>ESCAPED!</b>\n{u_m} threw a <b>Smoke Bomb</b> and escaped {t_m} with <code>0 💎</code> fine!"
+        else:
+            fine = min(35, us["gems"])
+            if fine > 0:
+                await update_user_stats(u.id, gems=-fine)
+            cap = f"🚔 <b>BUSTED!</b>\n{u_m} failed to rob {t_m} and paid a <code>{fine} 💎</code> fine!"
     await _send_gif_or_text(message, gif, cap)
 
 
@@ -247,7 +279,7 @@ async def kill_cmd(message: Message):
         return await message.reply("⚔️ Reply to someone's message to attack them!", parse_mode="HTML")
     u, t = message.from_user, message.reply_to_message.from_user
     if not is_real_user(t) or t.id == u.id:
-        return await message.reply("💢 You can't attack yourself, bots, or system accounts!", parse_mode="HTML")
+        return await message.reply("💢 You can only attack real group members!", parse_mode="HTML")
     if await _existing_rel(u.id, t.id):
         return await message.reply("💝 You can't attack your own Spouse or Family!", parse_mode="HTML")
 
@@ -258,7 +290,7 @@ async def kill_cmd(message: Message):
     if ts["ko_until"] > now:
         return await message.reply(f"🏥 {html.escape(t.first_name)} is already KO'd for <code>{int(ts['ko_until'] - now)}s</code>!", parse_mode="HTML")
     if now - KILL_CD.get(u.id, 0) < 300:
-        return await message.reply(f"⏳ Wait <code>{int(300 - (now - KILL_CD[u.id]))}s</code>.", parse_mode="HTML")
+        return await message.reply(f"⏳ Weapon cooling down! Wait <code>{int(300 - (now - KILL_CD[u.id]))}s</code>.", parse_mode="HTML")
 
     KILL_CD[u.id] = now
     u_inv, t_inv = await get_inventory(u.id), await get_inventory(t.id)
@@ -269,18 +301,18 @@ async def kill_cmd(message: Message):
     if random.random() < max(0.15, chance):
         if t_inv.get("revive", 0) > 0:
             await add_inventory_item(t.id, "revive", -1)
-            cap = f"🧪 <b>REVIVED!</b>\n{u_m} struck {t_m} down, but their <b>Revive Potion</b> saved them!"
+            cap = f"🧪 <b>REVIVED!</b>\n{u_m} struck {t_m} down, but their <b>Revive Potion</b> brought them back!"
         else:
             loot = min(300, max(10, int(ts["gems"] * 0.15))) if ts["gems"] >= 20 else 0
             await update_user_stats(t.id, gems=-loot, ko_until=now + 120)
             await update_user_stats(u.id, gems=loot + 25, xp=15)
             cap = f"⚔️ <b>ELIMINATED!</b>\n{u_m} defeated {t_m} (KO 2m) and looted <code>{loot + 25:,} 💎</code>!"
             if loot > 0 and ts.get("heir_id") and ts["heir_id"] > 0:
-                hid = ts["heir_id"]
-                hp_out = max(10, loot // 2)
-                hname = await _resolve_name(message.bot, hid)
-                await update_user_stats(hid, gems=hp_out)
-                cap += f"\n📜 <b>Inheritance:</b> {_mention(hid, hname)} received <code>{hp_out:,} 💎</code>!"
+                heir_id = ts["heir_id"]
+                heir_payout = max(10, loot // 2)
+                heir_name = await _resolve_name(message.bot, heir_id)
+                await update_user_stats(heir_id, gems=heir_payout)
+                cap += f"\n📜 <b>Inheritance:</b> {_mention(heir_id, heir_name)} received <code>{heir_payout:,} 💎</code>!"
     else:
         fine = min(20, us["gems"])
         if fine > 0:
@@ -290,7 +322,7 @@ async def kill_cmd(message: Message):
 
 
 # ==============================================================================
-# 3. MARRIAGE & INTERACTIVE /date
+# 3. MARRIAGE, INTERACTIVE /date & /marriagestatus
 # ==============================================================================
 DATE_SPOTS = {
     "wheel": ("🎡 Ferris Wheel", "You watched the city lights sparkle together from the top of the Ferris wheel!"),
@@ -306,18 +338,22 @@ async def marry_cmd(message: Message):
         return await message.reply("💍 Reply to someone to propose!", parse_mode="HTML")
     u, t = message.from_user, message.reply_to_message.from_user
     if not is_real_user(t) or t.id == u.id:
-        return await message.reply("💢 You can't marry yourself, bots, or system accounts!", parse_mode="HTML")
+        return await message.reply("💢 You can't marry yourself or a bot!", parse_mode="HTML")
     if await get_partner(u.id):
         return await message.reply("💢 You are already married!", parse_mode="HTML")
     if await get_partner(t.id):
         return await message.reply(f"💢 <b>{html.escape(t.full_name)}</b> is already married!", parse_mode="HTML")
     if rel := await _existing_rel(u.id, t.id):
         return await message.reply(f"💢 You are already <b>{html.escape(rel)}</b>!", parse_mode="HTML")
+
     btn = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="💍 Accept", callback_data=f"soc_m_acc_{t.id}_{u.id}", style="success"),
         InlineKeyboardButton(text="💔 Decline", callback_data=f"soc_m_rej_{t.id}_{u.id}", style="danger"),
     ]])
-    await message.reply(f"💍 <b>Marriage Proposal!</b>\n\n{_mention(u.id, u.first_name)} proposes to {_mention(t.id, t.first_name)}! 🌸", reply_markup=btn, parse_mode="HTML")
+    await message.reply(
+        f"💍 <b>Marriage Proposal!</b>\n\n{_mention(u.id, u.first_name)} proposes to {_mention(t.id, t.first_name)}! 🌸",
+        reply_markup=btn, parse_mode="HTML",
+    )
 
 
 @router.message(Command("divorce", prefix="/!"))
@@ -345,12 +381,16 @@ async def marriage_info_cmds(message: Message):
             return await message.reply(f"⏳ Already went on a date today! Next date in <code>{h}h {m}m</code>~", parse_mode="HTML")
         pname = await _resolve_name(message.bot, pid)
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎡 Ferris Wheel", callback_data=f"soc_date_{uid}_wheel", style="primary"),
-             InlineKeyboardButton(text="🍜 Midnight Ramen", callback_data=f"soc_date_{uid}_ramen", style="success")],
-            [InlineKeyboardButton(text="🏖️ Sunset Beach", callback_data=f"soc_date_{uid}_beach", style="primary"),
-             InlineKeyboardButton(text="⛩️ Summer Shrine", callback_data=f"soc_date_{uid}_shrine", style="danger")],
+            [
+                InlineKeyboardButton(text="🎡 Ferris Wheel", callback_data=f"soc_date_{uid}_wheel", style="primary"),
+                InlineKeyboardButton(text="🍜 Midnight Ramen", callback_data=f"soc_date_{uid}_ramen", style="success"),
+            ],
+            [
+                InlineKeyboardButton(text="🏖️ Sunset Beach", callback_data=f"soc_date_{uid}_beach", style="primary"),
+                InlineKeyboardButton(text="⛩️ Summer Shrine", callback_data=f"soc_date_{uid}_shrine", style="danger"),
+            ],
         ])
-        return await message.reply(f"🌹 <b>Date Night with {html.escape(pname)}!</b>\nPick your spot~ 💓", reply_markup=kb, parse_mode="HTML")
+        return await message.reply(f"🌹 <b>Date Night with {html.escape(pname)}!</b>\nPick where you want to go~ 💓", reply_markup=kb, parse_mode="HTML")
 
     t = message.reply_to_message.from_user if message.reply_to_message and message.reply_to_message.from_user else message.from_user
     info = await get_marriage_info(t.id)
@@ -395,6 +435,7 @@ async def family_request_cmd(message: Message):
         want = "Mom" if cmd == "makemom" else "Dad"
         if any(f["relation_type"] == want for f in await get_family(u.id)):
             return await message.reply(f"💢 You already have a <b>{want}</b>!", parse_mode="HTML")
+
     btn = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✅ Accept", callback_data=f"soc_fam_acc_{cmd}_{t.id}_{u.id}", style="success"),
         InlineKeyboardButton(text="❌ Decline", callback_data=f"soc_fam_rej_{cmd}_{t.id}_{u.id}", style="danger"),
@@ -406,16 +447,17 @@ async def family_request_cmd(message: Message):
 async def family_manage_cmds(message: Message):
     cmd, uid = _cmd(message), message.from_user.id
     if cmd == "runaway":
-        await runaway_family(uid); await _clear_heir_if(uid)
+        await runaway_family(uid)
+        await _clear_heir_if(uid)
         return await message.reply("🏃💨 You ran away from your family! (<i>Heir reset</i>)", parse_mode="HTML")
     if cmd == "heir":
         hid = (await get_user_stats(uid)).get("heir_id")
         if not hid:
-            return await message.reply("📜 No Heir set! Reply to Spouse/Family with <code>/setheir</code>.", parse_mode="HTML")
-        return await message.reply(f"📜 Your Heir is {_mention(hid, await _resolve_name(message.bot, hid))}!", parse_mode="HTML")
+            return await message.reply("📜 No Heir set! Reply to your Spouse/Family with <code>/setheir</code>.", parse_mode="HTML")
+        return await message.reply(f"📜 Your official Heir is {_mention(hid, await _resolve_name(message.bot, hid))}!", parse_mode="HTML")
     if cmd == "setheir":
         if not message.reply_to_message or not message.reply_to_message.from_user:
-            return await message.reply("📜 Reply to your Spouse or Family Member!", parse_mode="HTML")
+            return await message.reply("📜 Reply to your Spouse or Family Member to make them your Heir!", parse_mode="HTML")
         t = message.reply_to_message.from_user
         if not await _existing_rel(uid, t.id):
             return await message.reply("💢 Your Heir must be your Spouse or Family Member!", parse_mode="HTML")
@@ -426,8 +468,10 @@ async def family_manage_cmds(message: Message):
             return await message.reply("💢 Reply to a family member to disown them!", parse_mode="HTML")
         t = message.reply_to_message.from_user
         if not await _existing_rel(uid, t.id) or await get_partner(uid) == t.id:
-            return await message.reply("💢 Not in your non-spouse family!", parse_mode="HTML")
-        await remove_relation(uid, t.id); await _clear_heir_if(uid, t.id); await _clear_heir_if(t.id, uid)
+            return await message.reply("💢 Not in your non-spouse family! (Use <code>/divorce</code> for spouse.)", parse_mode="HTML")
+        await remove_relation(uid, t.id)
+        await _clear_heir_if(uid, t.id)
+        await _clear_heir_if(t.id, uid)
         return await message.reply(f"❌ Disowned <b>{html.escape(t.full_name)}</b>!", parse_mode="HTML")
 
     t = message.reply_to_message.from_user if message.reply_to_message and message.reply_to_message.from_user else message.from_user
@@ -455,7 +499,8 @@ async def family_tree_cmd(message: Message):
         pid = info["partner_id"]
         days = (datetime.now(timezone.utc) - info["marriage_date"].replace(tzinfo=timezone.utc)).days
         dur = f"({days}d)"
-        sp_name, sp_pfp = await _resolve_name(message.bot, pid), await _get_pfp(message.bot, pid)
+        sp_name = await _resolve_name(message.bot, pid)
+        sp_pfp = await _get_pfp(message.bot, pid)
     members = []
     for f in fam[:4]:
         rid = f["relative_id"]
@@ -465,53 +510,44 @@ async def family_tree_cmd(message: Message):
 
 
 # ==============================================================================
-# 5. /rep, /toprep (FIXED), /gender, /bio, /lovecalc
+# 5. REPUTATION, PROFILE & /lovecalc
 # ==============================================================================
 @router.message(Command("rep", "toprep", "gender", "bio", "lovecalc", prefix="/!"))
 async def rep_profile_cmds(message: Message):
     cmd, uid = _cmd(message), message.from_user.id
-
     if cmd == "toprep":
         pool = await get_pool()
         async with pool.acquire() as c:
-            rows = await c.fetch(
-                "SELECT user_id, rep FROM user_stats "
-                "WHERE rep > 0 AND user_id > 0 AND user_id NOT IN (777000, 1087968824, 136817688) "
-                "ORDER BY rep DESC LIMIT 10"
-            )
-        if not rows:
-            return await message.reply("⭐ Nobody has received Rep yet! Reply to someone helpful with <code>/rep</code>.", parse_mode="HTML")
+            rows = await c.fetch("SELECT user_id, rep FROM user_stats WHERE user_id > 0 AND user_id NOT IN (777000,1087968824,136817688) ORDER BY rep DESC LIMIT 10")
         medals = {1: "🥇", 2: "🥈", 3: "🥉"}
         lines = ["⭐ <b>Most Respected Users:</b>\n"]
         for i, r in enumerate(rows, 1):
             nm = await _resolve_name(message.bot, r["user_id"])
             lines.append(f"{medals.get(i, f'<b>{i}.</b>')} {html.escape(nm[:22])} — <code>{r['rep']} Rep</code>")
         return await message.reply("\n".join(lines), parse_mode="HTML")
-
     if cmd == "rep":
         if not message.reply_to_message or not message.reply_to_message.from_user:
             return await message.reply("⭐ Reply to someone helpful to give them <b>+1 Rep</b>!", parse_mode="HTML")
         u, t = message.from_user, message.reply_to_message.from_user
         if not is_real_user(t) or t.id == u.id:
-            return await message.reply("💢 You can't give Rep to yourself, bots, or system accounts!", parse_mode="HTML")
+            return await message.reply("💢 You can't give Rep to yourself or a bot!", parse_mode="HTML")
         now, s = time.time(), await get_user_stats(u.id)
         if now - float(s.get("last_rep") or 0) < 3600:
             return await message.reply(f"⏳ Wait <code>{int(3600 - (now - float(s['last_rep']))) // 60 + 1}m</code> before giving Rep again!", parse_mode="HTML")
-        await update_user_stats(u.id, rep_ts=now); await update_user_stats(t.id, rep=1)
+        await update_user_stats(u.id, rep_ts=now)
+        await update_user_stats(t.id, rep=1)
         ts = await get_user_stats(t.id)
         return await message.reply(f"⭐ {_mention(u.id, u.first_name)} gave <b>+1 Rep</b> to {_mention(t.id, t.first_name)}! (<i>Total: {ts['rep']}</i>)", parse_mode="HTML")
-
     if cmd == "gender":
         p = message.text.split()
         if len(p) < 2 or p[1].lower() not in ("male", "female", "other"):
             return await message.reply("🌸 Usage: <code>/gender male</code>, <code>female</code>, or <code>other</code>", parse_mode="HTML")
         await set_profile(uid, gender=p[1].capitalize())
-        return await message.reply(f"✅ Gender saved: <b>{p[1].capitalize()}</b>! (<i>Sibling roles updated automatically</i>)", parse_mode="HTML")
-
+        return await message.reply(f"✅ Gender saved: <b>{p[1].capitalize()}</b>! (<i>Sibling titles synced!</i>)", parse_mode="HTML")
     if cmd == "bio":
         p = message.text.split(None, 1)
         if len(p) < 2:
-            return await message.reply("📝 Usage: <code>/bio &lt;short bio&gt;</code>", parse_mode="HTML")
+            return await message.reply("📝 Usage: <code>/bio &lt;your short bio&gt;</code>", parse_mode="HTML")
         bio_txt = p[1].strip()[:180]
         await set_profile(uid, bio=bio_txt)
         return await message.reply(f"📝 Bio saved!\n<blockquote>{html.escape(bio_txt)}</blockquote>", parse_mode="HTML")
@@ -524,8 +560,8 @@ async def rep_profile_cmds(message: Message):
             return await message.reply("💘 Reply to someone or use <code>/lovecalc Name1 Name2</code>!", parse_mode="HTML")
         n1, n2 = p[1], p[2]
     pair = sorted([n1.lower(), n2.lower()])
-    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    pct = random.Random(int(hashlib.sha256(f"lc:{day}:{pair[0]}|{pair[1]}".encode()).hexdigest()[:10], 16)).randint(1, 100)
+    seed = int(hashlib.sha256(f"lc:{datetime.now(timezone.utc).strftime('%Y-%m-%d')}:{pair[0]}|{pair[1]}".encode()).hexdigest()[:10], 16)
+    pct = random.Random(seed).randint(1, 100)
     ship = (n1[: max(2, len(n1) // 2)] + n2[len(n2) // 2 :]).capitalize()
     hearts = "💖" * max(1, round(pct / 20)) + "🤍" * (5 - max(1, round(pct / 20)))
     verdict = "Destined soulmates! 💍" if pct >= 85 else ("Electric chemistry~ ⚡" if pct >= 60 else ("Cute potential! 🌸" if pct >= 35 else "Chaotic rivals 😅"))
@@ -558,11 +594,14 @@ async def social_callbacks(query: CallbackQuery):
         if uid != tid:
             return await query.answer("❌ Not for you!", show_alert=True)
         if act == "rej":
-            await query.message.edit_text("💔 Proposal declined... 😭", parse_mode="HTML"); return await query.answer()
+            await query.message.edit_text("💔 Proposal declined... 😭", parse_mode="HTML")
+            return await query.answer()
         if await get_partner(prop_id) or await get_partner(tid):
-            await query.message.edit_text("💢 Already married!", parse_mode="HTML"); return await query.answer()
+            await query.message.edit_text("💢 One of you is already married!", parse_mode="HTML")
+            return await query.answer()
         await set_marriage(prop_id, tid)
-        await query.message.edit_text(f"💖 <b>It's Official!</b>\n{_mention(prop_id, await _resolve_name(query.bot, prop_id))} 💍 {_mention(tid, query.from_user.first_name)} are now married! 🌸", parse_mode="HTML")
+        pname = await _resolve_name(query.bot, prop_id)
+        await query.message.edit_text(f"💖 <b>It's Official!</b>\n{_mention(prop_id, pname)} 💍 {_mention(tid, query.from_user.first_name)} are now married! 🌸", parse_mode="HTML")
         return await query.answer("💍 Congratulations!")
 
     if d.startswith("soc_div_"):
@@ -571,7 +610,8 @@ async def social_callbacks(query: CallbackQuery):
             return await query.answer("❌ Not yours!", show_alert=True)
         if act == "yes":
             pid = await get_partner(uid)
-            await remove_marriage(uid); await _clear_heir_if(uid, pid)
+            await remove_marriage(uid)
+            await _clear_heir_if(uid, pid)
             if pid: await _clear_heir_if(pid, uid)
             await query.message.edit_text("💔 Divorced. Both partners are single again...", parse_mode="HTML")
         else:
@@ -584,17 +624,20 @@ async def social_callbacks(query: CallbackQuery):
             return await query.answer("❌ Plan your own date with /date!", show_alert=True)
         pid = await get_partner(uid)
         if not pid:
-            return await query.answer("💔 No longer married!", show_alert=True)
-        now = time.time()
-        if now - float((await get_user_stats(uid)).get("last_date") or 0) < 86400:
+            return await query.answer("💔 You're no longer married!", show_alert=True)
+        now, s = time.time(), await get_user_stats(uid)
+        if now - float(s.get("last_date") or 0) < 86400:
             return await query.answer("⏳ Already went on a date today!", show_alert=True)
         bonus = 100 if (await get_inventory(uid)).get("gold_ring", 0) > 0 else 0
         reward = random.randint(150, 220) + bonus
-        await update_user_stats(uid, gems=reward, xp=35, date_ts=now); await update_user_stats(pid, gems=reward, xp=35)
+        await update_user_stats(uid, gems=reward, xp=35, date_ts=now)
+        await update_user_stats(pid, gems=reward, xp=35)
         title, story = DATE_SPOTS[spot]
+        pname = await _resolve_name(query.bot, pid)
         await query.message.edit_text(
             f"🌹 <b>Romantic Date — {title}</b>\n\n<blockquote>{story}</blockquote>\n\n"
-            f"💞 {_mention(uid, query.from_user.first_name)} &amp; {_mention(pid, await _resolve_name(query.bot, pid))} earned <code>+{reward:,} 💎</code> &amp; <code>+35 XP</code>!",
+            f"💞 {_mention(uid, query.from_user.first_name)} &amp; {_mention(pid, pname)} each earned <code>+{reward:,} 💎</code> &amp; <code>+35 XP</code>!"
+            + (" <i>(💍 +100 Gold Ring!)</i>" if bonus else ""),
             parse_mode="HTML",
         )
         return await query.answer("🌹 Sweet date!")
@@ -605,15 +648,22 @@ async def social_callbacks(query: CallbackQuery):
         if uid != tid:
             return await query.answer("❌ Not for you!", show_alert=True)
         if act == "rej":
-            await query.message.edit_text("❌ Declined.", parse_mode="HTML"); return await query.answer()
+            await query.message.edit_text("❌ Family request declined.", parse_mode="HTML")
+            return await query.answer()
         if rel := await _existing_rel(prop_id, tid):
-            await query.message.edit_text(f"💢 Already <b>{html.escape(rel)}</b>!", parse_mode="HTML"); return await query.answer()
+            await query.message.edit_text(f"💢 Already connected as <b>{html.escape(rel)}</b>!", parse_mode="HTML")
+            return await query.answer()
         r1, r2, _ = REL_MAP[cmd]
         if cmd == "sibling":
             gp = (await get_profile(prop_id)).get("gender", "").lower()
             gt = (await get_profile(tid)).get("gender", "").lower()
             r1 = "Brother" if gt == "male" else ("Sister" if gt == "female" else "Sibling")
             r2 = "Brother" if gp == "male" else ("Sister" if gp == "female" else "Sibling")
-        await add_relation(prop_id, tid, r1); await add_relation(tid, prop_id, r2)
-        await query.message.edit_text(f"🏡 {_mention(tid, query.from_user.first_name)} &amp; {_mention(prop_id, await _resolve_name(query.bot, prop_id))} are now family (<b>{r1} / {r2}</b>)! 🌸", parse_mode="HTML")
-        return await query.answer("✅ Welcome!")
+        await add_relation(prop_id, tid, r1)
+        await add_relation(tid, prop_id, r2)
+        pname = await _resolve_name(query.bot, prop_id)
+        await query.message.edit_text(
+            f"🏡 {_mention(tid, query.from_user.first_name)} &amp; {_mention(prop_id, pname)} are now family (<b>{r1} / {r2}</b>)! 🌸",
+            parse_mode="HTML",
+        )
+        return await query.answer("✅ Welcome to the family!")
