@@ -15,6 +15,8 @@ from aiogram.types import (
     CallbackQuery,
     ErrorEvent,
     BotCommand,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeAllGroupChats,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
 )
@@ -22,6 +24,8 @@ from aiogram.types import (
 from RUKA import LOGGER, CONFIG
 from RUKA.utils.db import (
     get_pool,
+    is_real_user,
+    is_real_user_id,
     get_bot_config,
     is_botbanned,
     is_gbanned,
@@ -29,6 +33,7 @@ from RUKA.utils.db import (
     get_disabled_cmds,
     get_chat_settings,
     cache_user,
+    cache_chat,
 )
 from RUKA.utils.perms import is_user_admin
 
@@ -46,9 +51,10 @@ class _BoundedMap(OrderedDict):
             self.popitem(last=False)
 
 
-_SEEN_USERS = _BoundedMap(2000)
-_CMD_RATE = _BoundedMap(1000)   # uid -> list[timestamps]
-_ERR_DEDUP = _BoundedMap(100)   # err_hash -> last_sent_ts
+_SEEN_USERS = _BoundedMap(2500)
+_SEEN_CHATS = _BoundedMap(1000)
+_CMD_RATE = _BoundedMap(1000)
+_ERR_DEDUP = _BoundedMap(100)
 _BOT_USERNAME = "RuukaChan_bot"
 
 
@@ -103,28 +109,20 @@ def _anilist_callback_html(bot_username: str) -> str:
 
 async def start_web_server() -> web.AppRunner | None:
     app = web.Application()
-
-    async def health(_request):
-        return web.Response(text="Ruka Sarashina is Online 🌸")
-
-    async def al_cb(_request):
-        return web.Response(text=_anilist_callback_html(_BOT_USERNAME), content_type="text/html")
-
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
-    app.router.add_get("/anilist/callback", al_cb)
+    app.router.add_get("/", lambda _r: web.Response(text="Ruka Sarashina is Online 🌸"))
+    app.router.add_get("/health", lambda _r: web.Response(text="Ruka Sarashina is Online 🌸"))
+    app.router.add_get("/anilist/callback", lambda _r: web.Response(text=_anilist_callback_html(_BOT_USERNAME), content_type="text/html"))
 
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", "10000"))
     try:
-        site = web.TCPSite(runner, "0.0.0.0", port)
-        await site.start()
+        await web.TCPSite(runner, "0.0.0.0", port).start()
         LOGGER.info(f"[WEB] Listening on 0.0.0.0:{port}")
         return runner
     except OSError as e:
         await runner.cleanup()
-        LOGGER.warning(f"[WEB] Port {port} already bound by core server ({e}); skipping duplicate listener.")
+        LOGGER.warning(f"[WEB] Port {port} already bound ({e}); skipping duplicate listener.")
         return None
 
 
@@ -152,39 +150,45 @@ async def _is_staff(uid: int) -> bool:
 
 
 async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
-    user = getattr(event, "from_user", None)
-    if not user or user.is_bot:
-        return await handler(event, data)
-    uid = user.id
-    now = time.time()
-
-    # 0. Cache @username every 30m for @username resolution
-    if user.username:
-        ck = (uid, user.username.lower())
-        if now - _SEEN_USERS.get(ck, 0) > 1800:
-            _SEEN_USERS[ck] = now
-            asyncio.create_task(cache_user(user))
-
     is_msg = isinstance(event, Message)
     chat = event.chat if is_msg else event.message.chat
 
+    # Never process channel broadcasts as user/group interactions
+    if chat.type == "channel":
+        return
+
+    user = getattr(event, "from_user", None)
+    if not user or user.is_bot:
+        return await handler(event, data)
+
+    uid = user.id
+    now = time.time()
+
+    # Sync real users (even without @username) & real groups to directories every 30m
+    if is_real_user(user) and now - _SEEN_USERS.get(uid, 0) > 1800:
+        _SEEN_USERS[uid] = now
+        asyncio.create_task(cache_user(user))
+
+    if chat.type in ("group", "supergroup") and now - _SEEN_CHATS.get(chat.id, 0) > 1800:
+        _SEEN_CHATS[chat.id] = now
+        asyncio.create_task(cache_chat(chat))
+
+    # Skip ban/throttle checks on Telegram service IDs (777000 auto-forwards, etc.)
+    if not is_real_user_id(uid):
+        return await handler(event, data)
+
     try:
-        # 1. Auto-kick GBanned users in groups
         if chat.type in ("group", "supergroup"):
             if gr := await is_gbanned(uid):
                 try:
                     await event.bot.ban_chat_member(chat.id, uid)
                     if is_msg:
-                        await event.answer(
-                            f"🌐 <b>GBanned User Removed:</b> {html.escape(user.full_name)} (<code>{html.escape(gr)}</code>)",
-                            parse_mode="HTML",
-                        )
+                        await event.answer(f"🌐 <b>GBanned User Removed:</b> {html.escape(user.full_name)} (<code>{html.escape(gr)}</code>)", parse_mode="HTML")
                 except Exception:
                     pass
                 return
 
         if not await _is_staff(uid):
-            # 2. BotBan check
             if await is_botbanned(uid):
                 if not is_msg:
                     await event.answer("🚫 You are banned from using Ruka.", show_alert=True)
@@ -193,14 +197,12 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
             txt = (event.text or event.caption or "") if is_msg else ""
             is_cmd = txt.startswith(("/", "!"))
 
-            # 3. Anti-spam command throttle (max 5 commands / 6s per non-staff user)
             if is_cmd:
                 ts = [t for t in _CMD_RATE.get(uid, []) if now - t < 6] + [now]
                 _CMD_RATE[uid] = ts
                 if len(ts) > 5:
                     return
 
-            # 4. Maintenance check
             if is_cmd or not is_msg:
                 if (await get_bot_config("maintenance", "off")) == "on":
                     rsn = html.escape(await get_bot_config("maintenance_reason", "Upgrading systems!"))
@@ -208,7 +210,6 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                         return await event.answer(f"🛠️ <b>Ruka is under maintenance:</b>\n{rsn}", parse_mode="HTML")
                     return await event.answer("🛠️ Ruka is under maintenance.", show_alert=True)
 
-                # 5. ForceSub check
                 if fs := await get_bot_config("forcesub"):
                     try:
                         mem = await event.bot.get_chat_member(fs, uid)
@@ -221,16 +222,13 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                             return await event.answer("🔒 <b>Join our updates channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
                         return await event.answer("🔒 Join our updates channel first!", show_alert=True)
 
-        # 6. Disabled commands check in groups (non-admins)
         if is_msg and chat.type in ("group", "supergroup"):
             txt = event.text or ""
             if txt.startswith(("/", "!")):
                 cmd = txt.split()[0].lstrip("/!").split("@")[0].lower()
                 if cmd not in ("enable", "disable", "disabled", "help", "start"):
-                    disabled = await get_disabled_cmds(chat.id)
-                    if cmd in disabled and not await is_user_admin(event.bot, chat.id, uid):
-                        s = await get_chat_settings(chat.id)
-                        if s.get("disable_del"):
+                    if cmd in await get_disabled_cmds(chat.id) and not await is_user_admin(event.bot, chat.id, uid):
+                        if (await get_chat_settings(chat.id)).get("disable_del"):
                             try:
                                 await event.delete()
                             except Exception:
@@ -241,15 +239,12 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
 
     res = await handler(event, data)
 
-    # 7. Clean commands in groups
-    if is_msg and chat.type in ("group", "supergroup"):
-        txt = event.text or ""
-        if txt.startswith(("/", "!")):
-            try:
-                if (await get_chat_settings(chat.id)).get("cleancommand"):
-                    await event.delete()
-            except Exception:
-                pass
+    if is_msg and chat.type in ("group", "supergroup") and (event.text or "").startswith(("/", "!")):
+        try:
+            if (await get_chat_settings(chat.id)).get("cleancommand"):
+                await event.delete()
+        except Exception:
+            pass
 
     return res
 
@@ -287,11 +282,7 @@ async def main():
             _ERR_DEDUP[ehash] = now
             if CONFIG.LOGS_CHANNEL:
                 try:
-                    await bot.send_message(
-                        CONFIG.LOGS_CHANNEL,
-                        f"🚨 <b>Error Telemetry:</b>\n<pre><code>{html.escape(err)}</code></pre>",
-                        parse_mode="HTML",
-                    )
+                    await bot.send_message(CONFIG.LOGS_CHANNEL, f"🚨 <b>Error Telemetry:</b>\n<pre><code>{html.escape(err)}</code></pre>", parse_mode="HTML")
                 except Exception:
                     pass
 
@@ -317,24 +308,35 @@ async def main():
         web_runner = await start_web_server()
         ka_task = asyncio.create_task(keep_alive())
 
+        # Scoped / command menus (PM vs Group)
         try:
             await bot.set_my_commands([
                 BotCommand(command="start", description="Start Ruka"),
-                BotCommand(command="help", description="Command Guide"),
+                BotCommand(command="help", description="Complete Command Guide"),
                 BotCommand(command="ruka", description="Chat with Ruka AI"),
                 BotCommand(command="imagine", description="Generate AI Art"),
                 BotCommand(command="anime", description="Search Anime"),
-                BotCommand(command="search", description="Scan Media / Anime"),
+                BotCommand(command="search", description="Scan Media or Search Web"),
                 BotCommand(command="shop", description="15h Gear Shop"),
-                BotCommand(command="duel", description="PvP Duel"),
-                BotCommand(command="boss", description="Spawn Raid Boss"),
-                BotCommand(command="info", description="Trainer Card"),
-                BotCommand(command="settings", description="Group Settings"),
-            ])
+                BotCommand(command="info", description="Your ELITE Trainer Card"),
+                BotCommand(command="connect", description="Connect a Group to Manage"),
+            ], scope=BotCommandScopeAllPrivateChats())
+            await bot.set_my_commands([
+                BotCommand(command="help", description="Command Guide"),
+                BotCommand(command="settings", description="Group Security Dashboard"),
+                BotCommand(command="adminpanel", description="Admin Control Panel"),
+                BotCommand(command="duel", description="Challenge to PvP Duel"),
+                BotCommand(command="boss", description="Summon Raid Boss"),
+                BotCommand(command="shop", description="15h Gear Shop"),
+                BotCommand(command="anime", description="Search Anime"),
+                BotCommand(command="search", description="Reverse Image / Web Scan"),
+                BotCommand(command="ruka", description="Talk to Ruka AI"),
+                BotCommand(command="info", description="Trainer & Social Card"),
+            ], scope=BotCommandScopeAllGroupChats())
         except Exception:
             pass
 
-        LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - Global HTML + Guard Active!)")
+        LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - Global HTML + Directory Guard Active!)")
 
         for cid in {CONFIG.LOGS_CHANNEL, CONFIG.SUPPORT_CHAT_ID}:
             if cid:
@@ -344,7 +346,7 @@ async def main():
                         f"💓 <b>Ruka Sarashina is Online!</b>\n"
                         f"• <b>Bot:</b> <code>@{html.escape(_BOT_USERNAME)}</code>\n"
                         f"• <b>Database:</b> <code>{html.escape(str(db_status))}</code>\n"
-                        f"• <b>Guard &amp; Telemetry:</b> <code>Active ⚡</code>",
+                        f"• <b>Guard &amp; Scoped Menus:</b> <code>Active ⚡</code>",
                         parse_mode="HTML",
                     )
                 except Exception:
