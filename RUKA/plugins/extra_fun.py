@@ -1,19 +1,35 @@
-import os, re, html, random, hashlib, asyncio, urllib.parse
+import os
+import re
+import html
+import base64
+import random
+import hashlib
+import asyncio
+import urllib.parse
 from io import BytesIO
 from datetime import datetime, timezone
+
 import aiohttp
 from PIL import Image
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    InputMediaPhoto, InputMediaAnimation,
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    InputMediaPhoto,
+    InputMediaAnimation,
 )
 
 router = Router()
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "") or os.getenv("GROK_API_KEY", "")
 SAUCENAO_KEY = os.getenv("SAUCENAO_API_KEY", "").strip()
 SERPAPI_KEY = os.getenv("SERPAPI_KEY", "").strip()
+VISION_MODELS = ["qwen/qwen3.8-27b", "meta-llama/llama-4-maverick-17b-128e-instruct"]
+
 _HTTP: aiohttp.ClientSession | None = None
 
 MORSE_ENCODE = {
@@ -25,6 +41,7 @@ MORSE_ENCODE = {
     ".": ".-.-.-", ",": "--..--", "?": "..--..", "!": "-.-.--", "-": "-....-", " ": "/",
 }
 MORSE_DECODE = {v: k for k, v in MORSE_ENCODE.items()}
+
 FALLBACK_FACTS = [
     "Octopuses have three hearts, nine brains, and blue copper-based blood.",
     "Honey never spoils—edible jars over 3,000 years old have been found in Egyptian tombs.",
@@ -82,44 +99,108 @@ def _daily_seed(*parts) -> random.Random:
 
 
 # ==============================================================================
-# 1. /search — LIVE CURRENT REVERSE IMAGE (Google Lens/SauceNAO/trace.moe) & WEB SEARCH
+# 1. /search — AI VISION + TRACE.MOE + SAUCENAO + LENS/YANDEX + WEB SEARCH
 # ==============================================================================
 async def _extract_jpeg(message: Message) -> bytes | None:
     t = message.reply_to_message or message
     fid = None
-    if t.photo: fid = t.photo[-1].file_id
+    if t.photo:
+        fid = t.photo[-1].file_id
     elif t.sticker:
         fid = t.sticker.file_id if (not t.sticker.is_animated and not t.sticker.is_video) else (t.sticker.thumbnail.file_id if t.sticker.thumbnail else None)
-    elif t.animation and t.animation.thumbnail: fid = t.animation.thumbnail.file_id
-    elif t.video and t.video.thumbnail: fid = t.video.thumbnail.file_id
-    elif t.video_note and t.video_note.thumbnail: fid = t.video_note.thumbnail.file_id
+    elif t.animation and t.animation.thumbnail:
+        fid = t.animation.thumbnail.file_id
+    elif t.video and t.video.thumbnail:
+        fid = t.video.thumbnail.file_id
+    elif t.video_note and t.video_note.thumbnail:
+        fid = t.video_note.thumbnail.file_id
     elif t.document and (t.document.mime_type or "").startswith("image/") and (t.document.file_size or 0) <= 10 * 1024 * 1024:
         fid = t.document.file_id
     if not fid:
         return None
     try:
         f = await message.bot.get_file(fid)
-        buf = BytesIO(); await message.bot.download_file(f.file_path, buf); buf.seek(0)
+        buf = BytesIO()
+        await message.bot.download_file(f.file_path, buf)
+        buf.seek(0)
         img = Image.open(buf).convert("RGB")
         img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-        out = BytesIO(); img.save(out, format="JPEG", quality=85)
+        out = BytesIO()
+        img.save(out, format="JPEG", quality=85)
         return out.getvalue()
     except Exception:
         return None
 
 
+async def _scan_vision(jpg: bytes, user_q: str = "") -> str | None:
+    if not GROQ_API_KEY:
+        return None
+    b64 = base64.b64encode(jpg).decode("ascii")
+    prompt = (
+        f"User question: {user_q}\nAnswer concisely based on the image."
+        if user_q else
+        "Identify what is in this image concisely (under 100 words, plain text without markdown):\n"
+        "1. Subject/character/person and the anime, game, or series if recognizable.\n"
+        "2. Brief description of the scene/meme/art.\n"
+        "3. Any visible text."
+    )
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+    s = await _session()
+    for model in VISION_MODELS:
+        try:
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}],
+                "temperature": 0.3,
+                "max_completion_tokens": 260,
+            }
+            async with s.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status == 200:
+                    txt = ((await r.json())["choices"][0]["message"].get("content") or "").strip()
+                    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+                    if txt:
+                        return txt
+        except Exception:
+            continue
+    return None
+
+
 async def _upload_temp(jpg: bytes) -> str | None:
+    s = await _session()
+    # 1. Uguu.se (3h temp host)
+    try:
+        form = aiohttp.FormData()
+        form.add_field("files[]", jpg, filename="scan.jpg", content_type="image/jpeg")
+        async with s.post("https://uguu.se/upload", data=form, timeout=aiohttp.ClientTimeout(total=8)) as r:
+            if r.status == 200:
+                j = await r.json()
+                files = j.get("files") or []
+                if files and files[0].get("url"):
+                    return files[0]["url"]
+    except Exception:
+        pass
+    # 2. Litterbox (1h temp host)
     try:
         form = aiohttp.FormData()
         form.add_field("reqtype", "fileupload")
         form.add_field("time", "1h")
         form.add_field("fileToUpload", jpg, filename="scan.jpg", content_type="image/jpeg")
-        s = await _session()
-        async with s.post("https://litterbox.catbox.moe/resources/internals/api.php", data=form) as r:
+        async with s.post("https://litterbox.catbox.moe/resources/internals/api.php", data=form, timeout=aiohttp.ClientTimeout(total=8)) as r:
             if r.status == 200:
                 u = (await r.text()).strip()
                 if u.startswith("http"):
                     return u
+    except Exception:
+        pass
+    # 3. Tmpfiles.org (direct /dl/ link)
+    try:
+        form = aiohttp.FormData()
+        form.add_field("file", jpg, filename="scan.jpg", content_type="image/jpeg")
+        async with s.post("https://tmpfiles.org/api/v1/upload", data=form, timeout=aiohttp.ClientTimeout(total=8)) as r:
+            if r.status == 200:
+                u = ((await r.json()).get("data") or {}).get("url") or ""
+                if u.startswith("http"):
+                    return u.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
     except Exception:
         pass
     return None
@@ -130,7 +211,7 @@ async def _scan_tracemoe(jpg: bytes) -> dict | None:
         form = aiohttp.FormData()
         form.add_field("image", jpg, filename="scan.jpg", content_type="image/jpeg")
         s = await _session()
-        async with s.post("https://api.trace.moe/search?cutBorders&anilistInfo", data=form) as r:
+        async with s.post("https://api.trace.moe/search?cutBorders&anilistInfo", data=form, timeout=aiohttp.ClientTimeout(total=10)) as r:
             if r.status == 200:
                 res = (await r.json()).get("result") or []
                 if res and float(res[0].get("similarity") or 0) >= 0.87:
@@ -150,7 +231,7 @@ async def _scan_saucenao(jpg: bytes) -> dict | None:
             form.add_field("api_key", SAUCENAO_KEY)
         form.add_field("file", jpg, filename="scan.jpg", content_type="image/jpeg")
         s = await _session()
-        async with s.post("https://saucenao.com/search.php", data=form) as r:
+        async with s.post("https://saucenao.com/search.php", data=form, timeout=aiohttp.ClientTimeout(total=10)) as r:
             if r.status == 200:
                 res = (await r.json()).get("results") or []
                 if res and float((res[0].get("header") or {}).get("similarity") or 0) >= 62.0:
@@ -229,11 +310,16 @@ async def search_media_cmd(message: Message):
         ]])
         return await st.edit_text("\n".join(parts), reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
-    st = await message.reply("🔍 <i>Scanning image across live databases...</i>", parse_mode="HTML")
-    anime_res, sauce_res, temp_url = await asyncio.gather(_scan_tracemoe(jpg), _scan_saucenao(jpg), _upload_temp(jpg))
+    st = await message.reply("🔍 <i>Scanning image across AI Vision &amp; reverse databases...</i>", parse_mode="HTML")
+    vision_res, anime_res, sauce_res, temp_url = await asyncio.gather(
+        _scan_vision(jpg, q),
+        _scan_tracemoe(jpg) if not q else asyncio.sleep(0, result=None),
+        _scan_saucenao(jpg) if not q else asyncio.sleep(0, result=None),
+        _upload_temp(jpg),
+    )
     lens_hits = await _scan_serp_lens(temp_url) if temp_url else []
 
-    lines = ["🔍 <b>Live Reverse Image Scan</b>\n"]
+    lines = ["🔍 <b>Ruka Reverse Media Scan</b>\n"]
     buttons = []
 
     if anime_res:
@@ -272,6 +358,10 @@ async def search_media_cmd(message: Message):
                 lines.append(f"• <a href='{html.escape(hit['link'])}'>{html.escape(hit['title'][:55])}</a>")
         lines.append("")
 
+    if vision_res:
+        clean_v = re.sub(r"\*\*(.+?)\*\*", r"\1", vision_res)
+        lines.append(f"🧠 <b>Visual Analysis:</b>\n<blockquote>{html.escape(clean_v[:1500])}</blockquote>")
+
     if temp_url:
         enc = urllib.parse.quote(temp_url, safe="")
         buttons.append([
@@ -279,9 +369,7 @@ async def search_media_cmd(message: Message):
             InlineKeyboardButton(text="🔎 Yandex", url=f"https://yandex.com/images/search?rpt=imageview&url={enc}", style="success"),
         ])
         buttons.append([InlineKeyboardButton(text="🖼️ TinEye", url=f"https://tineye.com/search?url={enc}", style="primary")])
-        if not anime_res and not sauce_res and not lens_hits:
-            lines.append("📸 Ready! Tap <b>Google Lens</b> or <b>Yandex</b> below to inspect live web matches (2026).")
-    elif not anime_res and not sauce_res:
+    elif not anime_res and not sauce_res and not vision_res:
         lines.append("💢 Couldn't match this image right now—try a clearer frame.")
 
     buttons.append([InlineKeyboardButton(text="🗑️ Close", callback_data="ef_close", style="danger")])
@@ -298,14 +386,19 @@ async def meter_cmds(message: Message):
     name = html.escape(t.full_name or "User")
     if cmd in ("love", "ship"):
         p = message.text.split(None, 2)
-        if len(p) >= 3: n1, n2 = html.escape(p[1]), html.escape(p[2])
-        elif message.reply_to_message and message.reply_to_message.from_user: n1, n2 = html.escape(message.from_user.first_name), html.escape(message.reply_to_message.from_user.first_name)
-        elif len(p) == 2: n1, n2 = html.escape(message.from_user.first_name), html.escape(p[1])
-        else: return await message.reply("💘 Usage: <code>/love Name1 Name2</code> or reply!", parse_mode="HTML")
+        if len(p) >= 3:
+            n1, n2 = html.escape(p[1]), html.escape(p[2])
+        elif message.reply_to_message and message.reply_to_message.from_user:
+            n1, n2 = html.escape(message.from_user.first_name), html.escape(message.reply_to_message.from_user.first_name)
+        elif len(p) == 2:
+            n1, n2 = html.escape(message.from_user.first_name), html.escape(p[1])
+        else:
+            return await message.reply("💘 Usage: <code>/love Name1 Name2</code> or reply!", parse_mode="HTML")
         pair = sorted([n1.lower(), n2.lower()])
         pct = _daily_seed("love", pair[0], pair[1]).randint(1, 100)
         verdict = "Soulmates! 💍" if pct >= 85 else ("Sparks flying! 💓" if pct >= 60 else ("Cute potential~ 🌸" if pct >= 35 else "Just friends 😅"))
         return await message.reply(f"💘 <b>Love Compatibility</b>\n\n<b>{n1}</b> ❤️ <b>{n2}</b>\n{_bar(pct)} <b>{pct}%</b>\n<i>{verdict}</i>", parse_mode="HTML")
+
     rng = _daily_seed(cmd, t.id)
     if cmd == "simprate": val = rng.randint(0, 100); return await message.reply(f"🥺 <b>{name}</b> Simp Level:\n{_bar(val)} <code>{val}%</code>", parse_mode="HTML")
     if cmd == "waifurate": val = rng.randint(1, 100); return await message.reply(f"🌸 <b>{name}</b> Waifu Rating:\n{_bar(val)} <code>{val}/100</code>", parse_mode="HTML")
@@ -323,7 +416,8 @@ async def text_stylers(message: Message):
         if r.video: return await message.reply_video(r.video.file_id, caption=r.caption, has_spoiler=True)
         if r.animation: return await message.reply_animation(r.animation.file_id, caption=r.caption, has_spoiler=True)
     text = _get_text(message)
-    if not text: return await message.reply(f"🌸 Give text or reply for <code>/{cmd}</code>!", parse_mode="HTML")
+    if not text:
+        return await message.reply(f"🌸 Give text or reply for <code>/{cmd}</code>!", parse_mode="HTML")
     if cmd == "spoiler": return await message.reply(f"<tg-spoiler>{html.escape(text[:3900])}</tg-spoiler>", parse_mode="HTML")
     if cmd == "mock": return await message.reply(html.escape("".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(text))[:4000]), parse_mode="HTML")
     if cmd == "reverse": return await message.reply(html.escape(text[::-1][:4000]), parse_mode="HTML")
@@ -341,9 +435,11 @@ async def text_stylers(message: Message):
 @router.message(Command("poll", prefix="/!"), F.chat.type.in_({"group", "supergroup"}))
 async def create_poll(message: Message):
     p = message.text.split(None, 1)
-    if len(p) < 2 or "|" not in p[1]: return await message.reply("📊 Usage: <code>/poll Question | Opt1 | Opt2</code>", parse_mode="HTML")
+    if len(p) < 2 or "|" not in p[1]:
+        return await message.reply("📊 Usage: <code>/poll Question | Opt1 | Opt2</code>", parse_mode="HTML")
     opts = [x.strip() for x in p[1].split("|") if x.strip()]
-    if len(opts) < 3: return await message.reply("💢 Need question + at least 2 options!", parse_mode="HTML")
+    if len(opts) < 3:
+        return await message.reply("💢 Need question + at least 2 options!", parse_mode="HTML")
     await message.bot.send_poll(message.chat.id, question=opts[0][:300], options=[o[:100] for o in opts[1:11]])
 
 
@@ -352,14 +448,17 @@ async def quick_fun(message: Message):
     cmd = _cmd_name(message)
     if cmd == "choose":
         p = message.text.split(None, 1)
-        if len(p) < 2 or "|" not in p[1]: return await message.reply("🌸 Usage: <code>/choose Pizza | Ramen</code>", parse_mode="HTML")
+        if len(p) < 2 or "|" not in p[1]:
+            return await message.reply("🌸 Usage: <code>/choose Pizza | Ramen</code>", parse_mode="HTML")
         opts = list(dict.fromkeys(x.strip() for x in p[1].split("|") if x.strip()))
         return await message.reply(f"💓 <b>Ruka chooses:</b> <code>{html.escape(random.choice(opts))}</code>!", parse_mode="HTML")
-    if cmd == "decide": return await message.reply(f"🎱 <b>Ruka's Decision:</b> {random.choice(['Yes! 💓', 'No! 💢', 'Maybe~ 🌸', 'Go for it! 🔥'])}", parse_mode="HTML")
+    if cmd == "decide":
+        return await message.reply(f"🎱 <b>Ruka's Decision:</b> {random.choice(['Yes! 💓', 'No! 💢', 'Maybe~ 🌸', 'Go for it! 🔥'])}", parse_mode="HTML")
     if cmd == "toss":
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🪙 Flip Again", callback_data="ef_toss", style="primary")]])
         return await message.reply(f"🪙 Landed on: <b>{random.choice(['Heads 🟡', 'Tails 🔵'])}</b>!", reply_markup=kb, parse_mode="HTML")
-    if cmd == "hugall": return await message.reply("🤗 <i>Ruka gives everyone a giant warm hug!</i> 💓", parse_mode="HTML")
+    if cmd == "hugall":
+        return await message.reply("🤗 <i>Ruka gives everyone a giant warm hug!</i> 💓", parse_mode="HTML")
     t = message.reply_to_message.from_user if message.reply_to_message and message.reply_to_message.from_user else message.from_user
     await message.reply(f"🔥 {random.choice(INSULTS).format(name=html.escape(t.first_name or 'you'))}", parse_mode="HTML")
 
@@ -367,10 +466,13 @@ async def quick_fun(message: Message):
 @router.message(Command("define", prefix="/!"))
 async def define_word(message: Message):
     p = message.text.split(None, 1)
-    if len(p) < 2: return await message.reply("📖 Usage: <code>/define serendipity</code>", parse_mode="HTML")
+    if len(p) < 2:
+        return await message.reply("📖 Usage: <code>/define serendipity</code>", parse_mode="HTML")
     d = await _fetch_json(f"https://api.dictionaryapi.dev/api/v2/entries/en/{urllib.parse.quote(p[1].strip())}")
-    if not isinstance(d, list) or not d: return await message.reply("💢 Word not found!", parse_mode="HTML")
-    e = d[0]; lines = [f"📖 <b>{html.escape(e.get('word', p[1]).title())}</b>\n"]
+    if not isinstance(d, list) or not d:
+        return await message.reply("💢 Word not found!", parse_mode="HTML")
+    e = d[0]
+    lines = [f"📖 <b>{html.escape(e.get('word', p[1]).title())}</b>\n"]
     for m in (e.get("meanings") or [])[:3]:
         if defs := m.get("definitions"):
             lines.append(f"• <i>({html.escape(m.get('partOfSpeech', 'word'))})</i> {html.escape(defs[0]['definition'])}")
@@ -403,7 +505,8 @@ async def api_fun_cmds(message: Message):
     if cmd == "fact": txt, kb = await _get_fact_msg(); return await message.reply(txt, reply_markup=kb, parse_mode="HTML")
     if cmd == "joke": txt, kb = await _get_joke_msg(); return await message.reply(txt, reply_markup=kb, parse_mode="HTML")
     url = await _get_pet_url(cmd)
-    if not url: return await message.reply(f"💢 Couldn't fetch {cmd}!", parse_mode="HTML")
+    if not url:
+        return await message.reply(f"💢 Couldn't fetch {cmd}!", parse_mode="HTML")
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"{'🐱 Another Cat' if cmd == 'cat' else '🐶 Another Dog'}", callback_data=f"ef_{cmd}", style="primary")]])
     cap = "🐱 <i>Meow~</i>" if cmd == "cat" else "🐶 <i>Woof~</i>"
     await (message.reply_animation(url, caption=cap, reply_markup=kb, parse_mode="HTML") if url.lower().endswith(".gif") else message.reply_photo(url, caption=cap, reply_markup=kb, parse_mode="HTML"))
