@@ -4,11 +4,13 @@ import html
 import base64
 import asyncio
 import urllib.parse
+from io import BytesIO
 from collections import OrderedDict
 
 import aiohttp
 from aiogram import Router, F
 from aiogram.filters import Command
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.types import Message, CallbackQuery, BufferedInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 
 from RUKA import LOGGER
@@ -24,6 +26,7 @@ CF_API_TOKEN = (os.getenv("CLOUDFLARE_API_TOKEN", "") or os.getenv("CF_API_TOKEN
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+CF_CHAT_MODELS = ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast"]
 
 SYSTEM_PROMPT = (
     "You are Ruka Sarashina—a charismatic, sharp-witted, playful anime girl with expressive energy (🌸💓✨). "
@@ -87,34 +90,57 @@ def _get_recent_context(chat_id: int, target_user_id: int = None) -> str:
     return "\n".join(f"{name}: {txt}" for _, name, txt in feed[-10:])
 
 
+def _save_mem(user_id: int, prompt: str, reply: str, use_memory: bool):
+    if use_memory:
+        history = USER_MEMORY.get(user_id, [])
+        USER_MEMORY[user_id] = (history + [{"role": "user", "content": prompt}, {"role": "assistant", "content": reply}])[-10:]
+
+
 async def ask_ruka_ai(user_id: int, prompt: str, chat_id: int = None, use_memory: bool = True) -> str:
     history = USER_MEMORY.get(user_id, []) if use_memory else []
     ctx = _get_recent_context(chat_id) if chat_id else ""
     sys_content = SYSTEM_PROMPT + (f"\n\nRecent group chat context:\n{ctx}" if ctx else "")
     messages = [{"role": "system", "content": sys_content}] + history + [{"role": "user", "content": prompt}]
-
     s = await _session()
+
+    # 1. Groq primary
     if GROQ_API_KEY:
         headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
         for model in GROQ_MODELS:
             try:
                 async with s.post(
-                    GROQ_URL,
-                    headers=headers,
+                    GROQ_URL, headers=headers,
                     json={"model": model, "messages": messages, "temperature": 0.8, "max_completion_tokens": 350},
                 ) as resp:
                     if resp.status == 200:
-                        data = await resp.json()
-                        reply = (data["choices"][0]["message"].get("content") or "").strip()
+                        reply = ((await resp.json())["choices"][0]["message"].get("content") or "").strip()
                         if reply:
-                            if use_memory:
-                                USER_MEMORY[user_id] = (history + [{"role": "user", "content": prompt}, {"role": "assistant", "content": reply}])[-10:]
+                            _save_mem(user_id, prompt, reply, use_memory)
                             return reply
                     else:
                         LOGGER.warning(f"[AI] Groq {model} HTTP {resp.status}")
             except Exception as e:
                 LOGGER.warning(f"[AI] Groq {model}: {e}")
 
+    # 2. Cloudflare Workers AI backup LLM
+    if CF_ACCOUNT_ID and CF_API_TOKEN:
+        cf_hdr = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
+        for cf_m in CF_CHAT_MODELS:
+            try:
+                url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{cf_m}"
+                async with s.post(url, headers=cf_hdr, json={"messages": messages, "max_tokens": 350}, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                    if resp.status == 200:
+                        j = await resp.json()
+                        reply = ((j.get("result") or {}).get("response") or "").strip()
+                        if reply:
+                            _save_mem(user_id, prompt, reply, use_memory)
+                            return reply
+                    else:
+                        LOGGER.warning(f"[AI] Cloudflare {cf_m} HTTP {resp.status}")
+            except Exception as e:
+                LOGGER.warning(f"[AI] Cloudflare {cf_m}: {e}")
+
+    # 3. Pollinations fallback
     try:
         headers = {"Content-Type": "application/json"}
         if POLLINATIONS_KEY:
@@ -125,11 +151,9 @@ async def ask_ruka_ai(user_id: int, prompt: str, chat_id: int = None, use_memory
             json={"model": "openai", "messages": messages, "max_tokens": 350},
         ) as resp:
             if resp.status == 200:
-                data = await resp.json()
-                reply = (data["choices"][0]["message"].get("content") or "").strip()
+                reply = ((await resp.json())["choices"][0]["message"].get("content") or "").strip()
                 if reply:
-                    if use_memory:
-                        USER_MEMORY[user_id] = (history + [{"role": "user", "content": prompt}, {"role": "assistant", "content": reply}])[-10:]
+                    _save_mem(user_id, prompt, reply, use_memory)
                     return reply
     except Exception:
         pass
@@ -147,6 +171,7 @@ async def ruka_ai_cmd(message: Message):
             "💓 <b>Talk to Ruka AI</b>\n\n"
             "• <code>/ruka What do you think about love?</code>\n"
             "• <code>/ai off</code> / <code>/ai on</code> — Toggle auto-replies here\n"
+            "• <code>/transcribe</code> — Reply to a voice note\n"
             "• <code>/clearai</code> — Reset your conversation memory",
             parse_mode="HTML",
         )
@@ -178,7 +203,7 @@ async def ruka_ai_cmd(message: Message):
 
 
 # ==============================================================================
-# 2. /roast, /compliment, /emojify, /summarize, /translate, /animeidea
+# 2. /roast, /compliment, /emojify, /summarize, /translate, /animeidea, /transcribe
 # ==============================================================================
 @router.message(Command("roast", prefix="/!"))
 async def roast_cmd(message: Message):
@@ -232,13 +257,70 @@ async def ai_tools(message: Message):
     await message.reply(_format_html(reply), parse_mode="HTML", disable_web_page_preview=True)
 
 
+@router.message(Command("transcribe", "stt", prefix="/!"))
+async def transcribe_cmd(message: Message):
+    r = message.reply_to_message
+    media = (r.voice or r.audio or r.video_note) if r else None
+    if not media:
+        return await message.reply("🎙️ Reply to a <b>voice note, audio, or video note</b> with <code>/transcribe</code>!", parse_mode="HTML")
+    if (getattr(media, "file_size", 0) or 0) > 15 * 1024 * 1024:
+        return await message.reply("💢 Audio is over 15 MB!", parse_mode="HTML")
+
+    wait = await message.reply("🎙️ <i>Listening &amp; transcribing...</i>", parse_mode="HTML")
+    try:
+        f = await message.bot.get_file(media.file_id)
+        buf = BytesIO()
+        await message.bot.download_file(f.file_path, buf)
+        audio_bytes = buf.getvalue()
+        s = await _session()
+        text_out = None
+
+        # 1. Groq Whisper (fast)
+        if GROQ_API_KEY:
+            try:
+                form = aiohttp.FormData()
+                form.add_field("file", audio_bytes, filename="audio.ogg", content_type="audio/ogg")
+                form.add_field("model", "whisper-large-v3-turbo")
+                async with s.post(
+                    "https://api.groq.com/openai/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                    data=form,
+                    timeout=aiohttp.ClientTimeout(total=25),
+                ) as resp:
+                    if resp.status == 200:
+                        text_out = ((await resp.json()).get("text") or "").strip()
+            except Exception as e:
+                LOGGER.warning(f"[STT] Groq: {e}")
+
+        # 2. Cloudflare @cf/openai/whisper backup
+        if not text_out and CF_ACCOUNT_ID and CF_API_TOKEN:
+            try:
+                url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/openai/whisper"
+                async with s.post(
+                    url,
+                    headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/octet-stream"},
+                    data=audio_bytes,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as resp:
+                    if resp.status == 200:
+                        j = await resp.json()
+                        text_out = ((j.get("result") or {}).get("text") or "").strip()
+            except Exception as e:
+                LOGGER.warning(f"[STT] Cloudflare Whisper: {e}")
+
+        if text_out:
+            return await wait.edit_text(f"🎙️ <b>Transcript:</b>\n<blockquote>{html.escape(text_out[:3600])}</blockquote>", parse_mode="HTML")
+        await wait.edit_text("💢 Couldn't transcribe audio right now!", parse_mode="HTML")
+    except Exception as e:
+        await wait.edit_text(f"💢 Transcription error: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+
 # ==============================================================================
-# 3. /imagine (Cloudflare Workers AI FLUX -> Pollinations -> AI Horde SD)
+# 3. /imagine (Cloudflare FLUX -> Pollinations -> Dynamic AI Horde)
 # ==============================================================================
-async def _generate_image_bytes(prompt: str) -> tuple[bytes | None, str]:
+async def _generate_image_bytes(prompt: str, wait_msg: Message | None = None) -> tuple[bytes | None, str]:
     s = await _session()
 
-    # 1. Cloudflare Workers AI FLUX.1 Schnell (10,000 free Neurons/day, fast ~3s)
     if CF_ACCOUNT_ID and CF_API_TOKEN:
         hdr = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
         for model, payload, label in (
@@ -258,35 +340,46 @@ async def _generate_image_bytes(prompt: str) -> tuple[bytes | None, str]:
                         b64 = (j.get("result") or j).get("image")
                         if b64:
                             return base64.b64decode(b64), label
+                    else:
+                        LOGGER.warning(f"[IMAGINE] Cloudflare {model} HTTP {r.status}")
             except Exception as e:
                 LOGGER.warning(f"[IMAGINE] Cloudflare {model}: {e}")
 
-    # 2. Pollinations (with optional key, plus legacy fallback)
-    enc = urllib.parse.quote(prompt)
-    seed = abs(hash(f"{prompt}{os.urandom(4)}")) % 1000000
-    p_urls = []
     if POLLINATIONS_KEY:
-        p_urls.append((f"https://gen.pollinations.ai/image/{enc}?model=flux&width=1024&height=1024&nologo=true&seed={seed}", {"Authorization": f"Bearer {POLLINATIONS_KEY}"}, "Pollinations FLUX"))
-    p_urls.append((f"https://image.pollinations.ai/prompt/{enc}?width=768&height=768&nologo=true&seed={seed}", {}, "Pollinations"))
-
-    for url, hdr, label in p_urls:
+        enc = urllib.parse.quote(prompt)
+        seed = abs(hash(f"{prompt}{os.urandom(4)}")) % 1000000
         try:
-            async with s.get(url, headers=hdr, timeout=aiohttp.ClientTimeout(total=25)) as r:
+            url = f"https://gen.pollinations.ai/image/{enc}?model=flux&width=1024&height=1024&nologo=true&seed={seed}"
+            async with s.get(url, headers={"Authorization": f"Bearer {POLLINATIONS_KEY}"}, timeout=aiohttp.ClientTimeout(total=30)) as r:
                 if r.status == 200 and r.headers.get("Content-Type", "").startswith("image/"):
                     raw = await r.read()
                     if len(raw) > 5000:
-                        return raw, label
-        except Exception:
-            continue
+                        return raw, "Pollinations FLUX"
+        except Exception as e:
+            LOGGER.warning(f"[IMAGINE] Pollinations: {e}")
 
-    # 3. Zero-key AI Horde (aihorde.net, 512x512 Stable Diffusion / Anime models)
     try:
+        top_models = ["Deliberate", "DreamShaper", "stable_diffusion"]
+        try:
+            async with s.get("https://aihorde.net/api/v2/status/models?type=image", timeout=aiohttp.ClientTimeout(total=5)) as mr:
+                if mr.status == 200:
+                    mlist = await mr.json()
+                    fast = sorted(
+                        [m for m in mlist if m.get("count", 0) >= 2 and "flux" not in m.get("name", "").lower()],
+                        key=lambda m: m.get("eta", 999),
+                    )
+                    if fast:
+                        top_models = [m["name"] for m in fast[:3]]
+        except Exception:
+            pass
+
         h_hdr = {"apikey": "0000000000", "Content-Type": "application/json", "Client-Agent": "RukaBot:2.0:tg"}
         payload = {
             "prompt": prompt,
-            "params": {"width": 512, "height": 512, "steps": 20, "n": 1},
-            "models": ["Anything v5", "MeinaMix", "Deliberate", "stable_diffusion"],
+            "params": {"width": 512, "height": 512, "steps": 18, "n": 1, "sampler_name": "k_euler_a"},
+            "models": top_models,
             "nsfw": False,
+            "r2": True,
         }
         async with s.post("https://aihorde.net/api/v2/generate/async", headers=h_hdr, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as r:
             if r.status not in (200, 202):
@@ -295,11 +388,25 @@ async def _generate_image_bytes(prompt: str) -> tuple[bytes | None, str]:
         if not job_id:
             return None, ""
 
-        for _ in range(28):
-            await asyncio.sleep(2.5)
+        for step in range(40):
+            await asyncio.sleep(3.0)
             async with s.get(f"https://aihorde.net/api/v2/generate/check/{job_id}", timeout=aiohttp.ClientTimeout(total=10)) as ck:
-                if ck.status == 200 and (await ck.json()).get("done"):
+                if ck.status != 200:
+                    continue
+                cd = await ck.json()
+                if cd.get("done"):
                     break
+                if cd.get("is_possible") is False:
+                    return None, ""
+                if wait_msg and step % 4 == 2:
+                    try:
+                        await wait_msg.edit_text(
+                            f"🎨 <i>Painting via AI Horde... (Queue: <code>#{cd.get('queue_position', '?')}</code> • Est: <code>{cd.get('wait_time', '?')}s</code>)</i>",
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+
         async with s.get(f"https://aihorde.net/api/v2/generate/status/{job_id}", timeout=aiohttp.ClientTimeout(total=12)) as st:
             if st.status == 200:
                 gens = (await st.json()).get("generations") or []
@@ -308,9 +415,9 @@ async def _generate_image_bytes(prompt: str) -> tuple[bytes | None, str]:
                     if img_url.startswith("http"):
                         async with s.get(img_url, timeout=aiohttp.ClientTimeout(total=20)) as ir:
                             if ir.status == 200:
-                                return await ir.read(), gens[0].get("model") or "AI Horde SD"
+                                return await ir.read(), gens[0].get("model") or "AI Horde"
                     else:
-                        return base64.b64decode(img_url), gens[0].get("model") or "AI Horde SD"
+                        return base64.b64decode(img_url), gens[0].get("model") or "AI Horde"
     except Exception as e:
         LOGGER.warning(f"[IMAGINE] AI Horde: {e}")
     return None, ""
@@ -323,10 +430,10 @@ async def imagine_cmd(message: Message):
         return await message.answer("🎨 Example: <code>/imagine anime girl blue ribbon neon sakura</code>", parse_mode="HTML")
 
     prompt = p[1].strip()[:400]
-    wait = await message.reply("🎨 <i>Painting your vision (may take a few seconds)...</i>", parse_mode="HTML")
+    wait = await message.reply("🎨 <i>Painting your vision...</i>", parse_mode="HTML")
     await message.bot.send_chat_action(message.chat.id, "upload_photo")
 
-    img_bytes, engine = await _generate_image_bytes(prompt)
+    img_bytes, engine = await _generate_image_bytes(prompt, wait_msg=wait)
     if img_bytes:
         try:
             await wait.delete()
@@ -342,11 +449,7 @@ async def imagine_cmd(message: Message):
             parse_mode="HTML",
         )
 
-    await wait.edit_text(
-        "💢 Image queue timed out or rate-limited!\n"
-        "<i>Tip: Add free <code>CLOUDFLARE_ACCOUNT_ID</code> + <code>CLOUDFLARE_API_TOKEN</code> (no card needed) in Render env for instant FLUX.1 Schnell images!</i>",
-        parse_mode="HTML",
-    )
+    await wait.edit_text("💢 Public image queue is overloaded or timed out!", parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("ai_del_"))
@@ -367,23 +470,23 @@ async def clear_ai_memory(message: Message):
 
 
 # ==============================================================================
-# 4. PASSIVE AUTO-CHAT WATCHER
+# 4. PASSIVE AUTO-CHAT WATCHER (Never Swallows Commands!)
 # ==============================================================================
 @router.message(F.text | F.caption)
 async def neuro_chat_watcher(message: Message):
     global _BOT_ID
     if not message.from_user or message.from_user.is_bot:
-        return
+        raise SkipHandler()
     text = (message.text or message.caption or "").strip()
     if not text or text.startswith(("/", "!")):
-        return
+        raise SkipHandler()
 
     feed = CHAT_FEED.get(message.chat.id, [])
     feed.append((message.from_user.id, message.from_user.first_name or "User", text))
     CHAT_FEED[message.chat.id] = feed[-25:]
 
     if await get_bot_config(f"ai_off_{message.chat.id}"):
-        return
+        raise SkipHandler()
 
     if _BOT_ID is None:
         _BOT_ID = (await message.bot.get_me()).id
@@ -408,3 +511,5 @@ async def neuro_chat_watcher(message: Message):
         if reply:
             tag = f"{_mention(message.from_user)} " if message.chat.type in ("group", "supergroup") else ""
             await message.reply(f"{tag}{_format_html(reply)}", parse_mode="HTML", disable_web_page_preview=True)
+        return
+    raise SkipHandler()
