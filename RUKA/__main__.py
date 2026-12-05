@@ -39,14 +39,14 @@ from RUKA.utils.perms import is_user_admin
 
 
 class _BoundedMap(OrderedDict):
-    def _init_(self, cap: int):
-        super()._init_()
+    def __init__(self, cap: int):
+        super().__init__()
         self.cap = cap
 
-    def _setitem_(self, k, v):
+    def __setitem__(self, k, v):
         if k in self:
             self.move_to_end(k)
-        super()._setitem_(k, v)
+        super().__setitem__(k, v)
         if len(self) > self.cap:
             self.popitem(last=False)
 
@@ -56,6 +56,10 @@ _SEEN_CHATS = _BoundedMap(1000)
 _CMD_RATE = _BoundedMap(1000)
 _ERR_DEDUP = _BoundedMap(100)
 _BOT_USERNAME = "RuukaChan_bot"
+
+
+def _as_iter(val) -> list:
+    return list(val) if isinstance(val, (list, tuple, set)) else []
 
 
 def _anilist_callback_html(bot_username: str) -> str:
@@ -141,8 +145,9 @@ async def keep_alive():
 
 
 async def _is_staff(uid: int) -> bool:
-    if uid in (CONFIG.OWNER_LIST or []) or uid in (CONFIG.DEV_LIST or []) or uid in (CONFIG.SUDO_LIST or []):
-        return True
+    for grp in (CONFIG.OWNER_LIST, CONFIG.DEV_LIST, CONFIG.SUDO_LIST):
+        if uid in _as_iter(grp):
+            return True
     try:
         return uid in (await get_all_staff())
     except Exception:
@@ -153,7 +158,6 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
     is_msg = isinstance(event, Message)
     chat = event.chat if is_msg else event.message.chat
 
-    # Never process channel broadcasts as user/group interactions
     if chat.type == "channel":
         return
 
@@ -164,7 +168,6 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
     uid = user.id
     now = time.time()
 
-    # Sync real users (even without @username) & real groups to directories every 30m
     if is_real_user(user) and now - _SEEN_USERS.get(uid, 0) > 1800:
         _SEEN_USERS[uid] = now
         asyncio.create_task(cache_user(user))
@@ -173,7 +176,6 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
         _SEEN_CHATS[chat.id] = now
         asyncio.create_task(cache_chat(chat))
 
-    # Skip ban/throttle checks on Telegram service IDs (777000 auto-forwards, etc.)
     if not is_real_user_id(uid):
         return await handler(event, data)
 
@@ -183,7 +185,10 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                 try:
                     await event.bot.ban_chat_member(chat.id, uid)
                     if is_msg:
-                        await event.answer(f"🌐 <b>GBanned User Removed:</b> {html.escape(user.full_name)} (<code>{html.escape(gr)}</code>)", parse_mode="HTML")
+                        await event.answer(
+                            f"🌐 <b>GBanned User Removed:</b> {html.escape(user.full_name)} (<code>{html.escape(gr)}</code>)",
+                            parse_mode="HTML",
+                        )
                 except Exception:
                     pass
                 return
@@ -219,7 +224,7 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                         url = f"https://t.me/{fs.lstrip('@')}" if str(fs).startswith("@") else "https://t.me/RukaSarashinaUpdates"
                         btn = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Join Updates Channel", url=url, style="primary")]])
                         if is_msg:
-                            return await event.answer(f"🔒 <b>Join our updates channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
+                            return await event.answer("🔒 <b>Join our updates channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
                         return await event.answer("🔒 Join our updates channel first!", show_alert=True)
 
         if is_msg and chat.type in ("group", "supergroup"):
@@ -251,6 +256,8 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
 
 async def main():
     global _BOT_USERNAME
+    web_runner = await start_web_server()
+
     db_status = "✅ Connected"
     try:
         await get_pool()
@@ -260,9 +267,7 @@ async def main():
         LOGGER.warning(f"[DB] Pre-warm skipped: {e}")
 
     bot = Bot(token=CONFIG.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    web_runner = None
     ka_task = None
-    hexa_task = None
 
     try:
         me = await bot.get_me()
@@ -274,7 +279,7 @@ async def main():
 
         @dp.errors()
         async def error_telemetry(event: ErrorEvent):
-            err = "".join(traceback.format_exception(type(event.exception), event.exception, event.exception._traceback_))[-1400:]
+            err = "".join(traceback.format_exception(type(event.exception), event.exception, event.exception.__traceback__))[-1400:]
             LOGGER.error(f"[ERROR] {err}")
             ehash = hash(err[-300:])
             now = time.time()
@@ -298,19 +303,25 @@ async def main():
         from RUKA.plugins.fun_anime import router as fun_router
         from RUKA.plugins.extra_fun import router as extra_router
         from RUKA.plugins.ai_ruka import router as ai_router
-        from RUKA.plugins.hexa_farmer import router as hexa_router
 
-        for r in (
+        routers = [
             start_router, admin_router, owner_router, db_router,
             settings_router, locks_router, games_router, social_router,
-            fun_router, extra_router, ai_router, hexa_router,
-        ):
+            fun_router, extra_router, ai_router,
+        ]
+
+        try:
+            from RUKA.plugins.hexa_farmer import router as hexa_router
+            routers.append(hexa_router)
+            LOGGER.info("[PLUGIN] Loaded hexa_farmer")
+        except Exception as e:
+            LOGGER.warning(f"[PLUGIN] hexa_farmer skipped: {e}")
+
+        for r in routers:
             dp.include_router(r)
 
-        web_runner = await start_web_server()
         ka_task = asyncio.create_task(keep_alive())
 
-        # Scoped / command menus (PM vs Group)
         try:
             await bot.set_my_commands([
                 BotCommand(command="start", description="Start Ruka"),
@@ -340,19 +351,6 @@ async def main():
 
         LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - Global HTML + Directory Guard Active!)")
 
-        # ---------------------------------------------------------------
-        # HeXa auto-farmer (Telethon user session, independent of aiogram)
-        # Toggle with /hexa and /hexastop in Telegram.
-        # ---------------------------------------------------------------
-        try:
-            if os.getenv("HEXA_AUTOSTART", "off").lower() == "on":
-                from RUKA.plugins.hexa_farmer import HexaFarmer
-                bot.hexa_farmer = HexaFarmer(bot)
-                hexa_task = asyncio.create_task(bot.hexa_farmer.start())
-                LOGGER.info("[HEXA] autostart requested")
-        except Exception as e:
-            LOGGER.warning(f"[HEXA] autostart skipped: {e}")
-
         for cid in {CONFIG.LOGS_CHANNEL, CONFIG.SUPPORT_CHAT_ID}:
             if cid:
                 try:
@@ -377,21 +375,22 @@ async def main():
             except Exception as e:
                 LOGGER.warning(f"[POLLING] Reconnecting: {e}")
                 await asyncio.sleep(3)
+    except Exception:
+        traceback.print_exc()
+        raise
     finally:
+        farmer = getattr(bot, "hexa_farmer", None)
+        if farmer:
+            try:
+                await farmer.stop()
+            except Exception:
+                pass
         if ka_task:
             ka_task.cancel()
-        if hexa_task:
-            hexa_task.cancel()
-        try:
-            hf = getattr(bot, "hexa_farmer", None)
-            if hf is not None:
-                await hf.stop()
-        except Exception:
-            pass
         if web_runner:
             await web_runner.cleanup()
         await bot.session.close()
 
 
-if _name_ == "_main_":
+if __name__ == "__main__":
     asyncio.run(main())
