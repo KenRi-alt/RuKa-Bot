@@ -1,7 +1,8 @@
 import os
-import asyncio
-import random
 import re
+import html
+import random
+import asyncio
 
 from aiogram import Router
 from aiogram.filters import Command
@@ -15,24 +16,17 @@ from RUKA import LOGGER, CONFIG
 
 router = Router(name="hexa_farmer")
 
-# ------------------------------------------------------------------
-# Config
-# ------------------------------------------------------------------
 BU = os.getenv("HEXA_BOT", "@HeXamonbot")
 
-# Human pacing
 HUNT_MIN, HUNT_MAX = 6.0, 15.0
 CLICK_MIN, CLICK_MAX = 1.2, 3.8
 REST_MIN, REST_MAX = 90, 240
 REST_EVERY = 55
 HUNTS_PER_HOUR = 48
 DAILY_HUNTS = 320
-WATCH_GAP = 45          # no bot activity for this long -> nudge a hunt
+WATCH_GAP = 45
 TELEGRAM_LIMIT = 4096
 
-# Type chart: only immunities (0) and super-effective (2) are listed.
-# Anything not listed is treated as 1x, which keeps move choice driven
-# mostly by raw power.
 CHART_RAW = (
     "Normal:Ghost0;"
     "Fighting:Normal2,Ice2,Rock2,Dark2,Steel2,Ghost0;"
@@ -54,7 +48,7 @@ CHART_RAW = (
     "Fairy:Fighting2,Dragon2,Dark2"
 )
 
-CHART = {}
+CHART: dict[str, dict[str, float]] = {}
 for _p in CHART_RAW.split(";"):
     if not _p:
         continue
@@ -65,7 +59,6 @@ for _p in CHART_RAW.split(";"):
         if _m:
             CHART[_k][_m.group(1)] = float(_m.group(2))
 
-# Buttons that are never moves
 SKIP = {
     "poke ball", "pokeball", "great ball", "ultra ball", "premier ball",
     "run", "flee", "pokemons", "pokemon", "moves", "skip", "back",
@@ -83,27 +76,31 @@ BATTLE_END = (
 )
 
 
-def _nz(text):
+def _nz(text: str | None) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
 
 
-def _buttons(message):
-    return [
-        (b.text or "").strip()
-        for row in (message.buttons or [])
-        for b in row
-        if (b.text or "").strip()
-    ]
+def _button_coords(message) -> list[tuple[int, int, str]]:
+    out = []
+    for r_idx, row in enumerate(message.buttons or []):
+        for c_idx, b in enumerate(row):
+            lbl = (b.text or "").strip()
+            if lbl:
+                out.append((r_idx, c_idx, lbl))
+    return out
 
 
-def _is_action(label):
+def _is_action(label: str) -> bool:
     key = _nz(label)
     return any(key == a or key.startswith(a + " ") for a in SKIP)
 
 
-def _is_owner(user_id):
+def _is_owner(user_id: int | None) -> bool:
+    if not user_id:
+        return False
     for group in ("OWNER_LIST", "DEV_LIST", "SUDO_LIST"):
-        if user_id in (getattr(CONFIG, group, None) or []):
+        vals = getattr(CONFIG, group, None)
+        if isinstance(vals, (list, tuple, set)) and user_id in vals:
             return True
     return False
 
@@ -113,161 +110,172 @@ class HexaFarmer:
 
     def __init__(self, bot=None):
         self.bot = bot
-        self.loop = getattr(bot, "loop", None) or asyncio.get_event_loop()
-        self.client = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.client: TelegramClient | None = None
+        self.target = BU
         self.cb = None
+        self.watch_task: asyncio.Task | None = None
+        self.run_task: asyncio.Task | None = None
+        self._timers: set[asyncio.TimerHandle] = set()
         self.st = {
             "hunts": 0, "daily": 0, "rest": 0, "ht": 0.0, "dt": 0.0,
-            "busy": False, "stop": False, "in_battle": False,
+            "busy": False, "stop": True, "in_battle": False,
             "sig": "", "mv": "", "bad": set(), "err": "", "last": 0.0,
             "wins": 0, "losses": 0,
         }
 
-    # ---------------------------------------------------------------
-    # Telethon client
-    # ---------------------------------------------------------------
-    def _client(self):
+    def _client(self) -> TelegramClient:
         if self.client is not None:
             return self.client
 
         session = os.getenv("TELETHON_SESSION", "").strip()
-        api_id = int(os.getenv("API_ID") or os.getenv("TG_API_ID") or 0)
-        api_hash = (os.getenv("API_HASH") or os.getenv("TG_API_HASH") or "").strip()
+        api_id = int(os.getenv("API_ID") or os.getenv("TG_API_ID") or getattr(CONFIG, "API_ID", 0) or 0)
+        api_hash = (os.getenv("API_HASH") or os.getenv("TG_API_HASH") or getattr(CONFIG, "API_HASH", "") or "").strip()
 
         if not api_id or not api_hash or not session:
-            raise RuntimeError(
-                "Missing API_ID / API_HASH / TELETHON_SESSION in environment"
-            )
+            raise RuntimeError("Missing API_ID / API_HASH / TELETHON_SESSION in environment")
 
-        self.client = TelegramClient(
-            StringSession(session), api_id, api_hash
-        )
+        self.client = TelegramClient(StringSession(session), api_id, api_hash)
         return self.client
 
-    def later(self, delay, fn):
-        """Schedule fn on the bot's loop without relying on a long task."""
-        self.loop.call_later(delay, lambda: asyncio.ensure_future(fn()))
+    def later(self, delay: float, fn):
+        if self.st["stop"] or self.loop is None:
+            return
+        handle_box = []
 
-    async def snd(self, text):
-        """Send text, splitting at Telegram's 4096 character limit."""
+        def _fire():
+            if handle_box:
+                self._timers.discard(handle_box[0])
+            if not self.st["stop"]:
+                asyncio.create_task(fn())
+
+        h = self.loop.call_later(delay, _fire)
+        handle_box.append(h)
+        self._timers.add(h)
+
+    def _cancel_timers(self):
+        for h in list(self._timers):
+            h.cancel()
+        self._timers.clear()
+
+    async def _click_btn(self, message, r_idx: int, c_idx: int):
+        try:
+            await message.click(r_idx, c_idx)
+        except FloodWaitError as e:
+            await asyncio.sleep(e.seconds + 2)
+        except Exception as e:
+            self.st["err"] = repr(e)
+            LOGGER.warning(f"[HEXA] click failed: {e!r}")
+
+    async def snd(self, text: str):
         text = str(text)
         client = self.client
-
         if len(text) <= TELEGRAM_LIMIT:
-            return await client.send_message(BU, text)
-
+            return await client.send_message(self.target, text)
         first = None
         for i in range(0, len(text), TELEGRAM_LIMIT):
-            msg = await client.send_message(BU, text[i:i + TELEGRAM_LIMIT])
+            msg = await client.send_message(self.target, text[i:i + TELEGRAM_LIMIT])
             if first is None:
                 first = msg
             await asyncio.sleep(0.8)
         return first
 
-    # ---------------------------------------------------------------
-    # Move selection
-    # ---------------------------------------------------------------
-    def pick(self, message):
-        """Best move = power * type multiplier, skipping immunities."""
+    def pick(self, message) -> tuple[int, int, str] | None:
         text = message.text or ""
         low = text.lower()
-        labels = _buttons(message)
+        btns = _button_coords(message)
 
         target_type = None
-        moves = {}
+        moves: dict[str, tuple[str, int]] = {}
         lines = text.splitlines()
 
         for i, line in enumerate(lines):
             match = MOVE_LINE.match(line.strip())
             if not match:
                 continue
-
             name = match.group(1).strip()
             mtype = match.group(2).strip()
-
             nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
             power = POWER_LINE.search(nxt)
-
             if power:
                 moves[_nz(name)] = (mtype, int(power.group(1)))
             elif target_type is None:
                 target_type = mtype
 
-        # The game told us the last move had no effect -> skip it
         if any(w in low for w in NO_EFFECT):
             return None
 
         candidates = []
-        for label in labels:
+        for r_idx, c_idx, label in btns:
             key = _nz(label)
-
-            if _is_action(label):
-                continue
-            if key in self.st["bad"]:
+            if _is_action(label) or key in self.st["bad"]:
                 continue
 
-            data = moves.get(key)
-            if data is None:
-                data = next(
-                    (v for mk, v in moves.items()
-                     if key.startswith(mk) or mk.startswith(key)),
-                    None,
-                )
+            data = moves.get(key) or next(
+                (v for mk, v in moves.items() if key.startswith(mk) or mk.startswith(key)),
+                None,
+            )
             if not data:
                 continue
 
             mtype, power = data
-            multiplier = CHART.get(mtype, {}).get(target_type, 1.0)
-            if multiplier == 0:
+            mult = CHART.get(mtype, {}).get(target_type, 1.0)
+            if mult == 0:
                 continue
-
-            candidates.append((power * multiplier, label))
+            candidates.append((power * mult, r_idx, c_idx, label))
 
         if not candidates:
             return None
 
         candidates.sort(reverse=True)
+        chosen = candidates[1] if (len(candidates) > 1 and random.random() < 0.12) else candidates[0]
+        return chosen[1], chosen[2], chosen[3]
 
-        # Occasionally use the runner-up so the pattern looks less robotic
-        if len(candidates) > 1 and random.random() < 0.12:
-            return candidates[1][1]
-        return candidates[0][1]
+    async def start(self) -> dict:
+        self.loop = asyncio.get_running_loop()
+        await self.stop()
 
-    # ---------------------------------------------------------------
-    # Lifecycle
-    # ---------------------------------------------------------------
-    async def start(self):
         client = self._client()
-
         if not client.is_connected():
             await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("TELETHON_SESSION is invalid or expired!")
+
+        self.target = await client.get_entity(BU)
 
         for handler, event in list(client.list_event_handlers()):
             client.remove_event_handler(handler, event)
 
-        self.st["stop"] = False
-        self.st["in_battle"] = False
-        self.st["busy"] = False
+        self.st.update({
+            "stop": False, "in_battle": False, "busy": False,
+            "sig": "", "mv": "", "err": "", "last": self.loop.time(),
+        })
+        self.st["bad"].clear()
 
-        self.cb = lambda ev: asyncio.ensure_future(self.on_message(ev))
-        client.add_event_handler(
-            self.cb, events.NewMessage(chats=BU, incoming=True)
-        )
-        client.add_event_handler(self.cb, events.MessageEdited(chats=BU))
+        self.cb = lambda ev: asyncio.create_task(self.on_message(ev))
+        client.add_event_handler(self.cb, events.NewMessage(chats=self.target, incoming=True))
+        client.add_event_handler(self.cb, events.MessageEdited(chats=self.target))
 
+        self.run_task = asyncio.create_task(client.run_until_disconnected())
         await self.snd("/start")
 
-        self.st["last"] = self.loop.time()
-        self.later(3, self.hunt)
-        self.loop.create_task(self.watch())
+        self.later(3.0, self.hunt)
+        self.watch_task = asyncio.create_task(self.watch())
 
         LOGGER.info(f"[HEXA] farmer started -> {BU}")
         return {"started": True, "connected": client.is_connected()}
 
-    async def stop(self):
+    async def stop(self) -> dict:
         self.st["stop"] = True
         self.st["in_battle"] = False
         self.st["busy"] = False
+        self._cancel_timers()
+
+        for task in (self.watch_task, self.run_task):
+            if task and not task.done():
+                task.cancel()
+        self.watch_task = None
+        self.run_task = None
 
         if self.client is not None:
             try:
@@ -278,18 +286,13 @@ class HexaFarmer:
         LOGGER.info("[HEXA] farmer stopped")
         return {"stopped": True}
 
-    # ---------------------------------------------------------------
-    # Hunt chain (self-rescheduling, no long-lived task)
-    # ---------------------------------------------------------------
     async def hunt(self):
         if self.st["stop"]:
             return
-
         now = self.loop.time()
 
         if self.st["ht"] == 0:
             self.st["ht"] = self.st["dt"] = now
-
         if now - self.st["ht"] >= 3600:
             self.st["ht"], self.st["hunts"] = now, 0
         if now - self.st["dt"] >= 86400:
@@ -316,15 +319,12 @@ class HexaFarmer:
             LOGGER.warning(f"[HEXA] hunt error: {e!r}")
 
         self.st["last"] = self.loop.time()
-
+        delay = random.uniform(REST_MIN, REST_MAX) if self.st["rest"] >= REST_EVERY else random.uniform(HUNT_MIN, HUNT_MAX)
         if self.st["rest"] >= REST_EVERY:
             self.st["rest"] = 0
-            self.later(random.uniform(REST_MIN, REST_MAX), self.hunt)
-        else:
-            self.later(random.uniform(HUNT_MIN, HUNT_MAX), self.hunt)
+        self.later(delay, self.hunt)
 
     async def watch(self):
-        """Safety net: if the bot went quiet, kick off another hunt."""
         while not self.st["stop"]:
             await asyncio.sleep(20)
             if self.st["stop"]:
@@ -334,36 +334,29 @@ class HexaFarmer:
                     self.st["last"] = self.loop.time()
                     self.later(1, self.hunt)
 
-    # ---------------------------------------------------------------
-    # Message handling
-    # ---------------------------------------------------------------
     async def on_message(self, event):
         message = event.message
         st = self.st
-
         if not message or st["stop"]:
             return
 
         text = (message.text or "").lower()
-        labels = _buttons(message)
-
+        btns = _button_coords(message)
         st["last"] = self.loop.time()
 
-        # The game says the move had no effect -> blacklist it
         if any(w in text for w in NO_EFFECT) and st["mv"]:
             st["bad"].add(st["mv"])
 
-        # Battle finished        if any(k in text for k in BATTLE_END):
+        # Battle finished
+        if any(k in text for k in BATTLE_END):
             if any(k in text for k in ("you won", "victory", "defeated your")):
                 st["wins"] += 1
             elif any(k in text for k in ("you lost", "knocked out", "fainted")):
                 st["losses"] += 1
-
             st["in_battle"] = False
             st["sig"] = ""
             st["mv"] = ""
             st["bad"].clear()
-
             self.later(random.uniform(4, 9), self.hunt)
             return
 
@@ -371,64 +364,44 @@ class HexaFarmer:
             return
 
         # Spawn screen -> press Battle
-        if any(_nz(l) == "battle" for l in labels) and "has appeared" in text:
+        battle_btn = next(((r, c, l) for r, c, l in btns if _nz(l) == "battle"), None)
+        if battle_btn and "has appeared" in text:
             st["busy"] = True
             st["in_battle"] = True
-
-            await asyncio.sleep(random.uniform(CLICK_MIN, CLICK_MAX))
-
             try:
-                await message.click(text="Battle")
-            except FloodWaitError as e:
-                await asyncio.sleep(e.seconds + 2)
-            except Exception as e:
-                st["err"] = repr(e)
-                LOGGER.warning(f"[HEXA] Battle click failed: {e!r}")
-
-            st["busy"] = False
+                await asyncio.sleep(random.uniform(CLICK_MIN, CLICK_MAX))
+                await self._click_btn(message, battle_btn[0], battle_btn[1])
+            finally:
+                st["busy"] = False
             return
 
         # Battle screen -> pick and press a move
-        if "current turn:" in text or ("power:" in text and labels):
+        if btns and ("current turn:" in text or "power:" in text):
             st["in_battle"] = True
-
             signature = f"{message.id}:{len(text)}"
             if signature == st["sig"]:
                 return
 
             st["busy"] = True
             st["sig"] = signature
-
-            await asyncio.sleep(random.uniform(CLICK_MIN, CLICK_MAX))
-
-            move = self.pick(message)
-            if move:
-                st["mv"] = _nz(move)
-                try:
-                    await message.click(text=move)
-                except FloodWaitError as e:
-                    await asyncio.sleep(e.seconds + 2)
-                except Exception as e:
-                    st["err"] = repr(e)
-                    LOGGER.warning(f"[HEXA] move click failed: {e!r}")
-            else:
-                # Last resort: any button that is not an action button
-                fallback = [l for l in labels if not _is_action(l)]
-                if fallback:
-                    choice = random.choice(fallback)
-                    st["mv"] = _nz(choice)
-                    try:
-                        await message.click(text=choice)
-                    except Exception as e:
-                        st["err"] = repr(e)
-
-            await asyncio.sleep(random.uniform(CLICK_MIN, CLICK_MAX))
-            st["busy"] = False
+            try:
+                await asyncio.sleep(random.uniform(CLICK_MIN, CLICK_MAX))
+                chosen = self.pick(message)
+                if chosen:
+                    r_idx, c_idx, move = chosen
+                    st["mv"] = _nz(move)
+                    await self._click_btn(message, r_idx, c_idx)
+                else:
+                    fallback = [(r, c, l) for r, c, l in btns if not _is_action(l)]
+                    if fallback:
+                        r_idx, c_idx, choice = random.choice(fallback)
+                        st["mv"] = _nz(choice)
+                        await self._click_btn(message, r_idx, c_idx)
+                await asyncio.sleep(random.uniform(CLICK_MIN, CLICK_MAX))
+            finally:
+                st["busy"] = False
 
 
-# ------------------------------------------------------------------
-# Owner commands
-# ------------------------------------------------------------------
 def _farmer(message: Message) -> HexaFarmer:
     farmer = getattr(message.bot, "hexa_farmer", None)
     if farmer is None:
@@ -437,44 +410,37 @@ def _farmer(message: Message) -> HexaFarmer:
     return farmer
 
 
-@router.message(Command("hexa"))
+@router.message(Command("hexa", prefix="/!"))
 async def hexa_start(message: Message):
     if not _is_owner(message.from_user.id):
-        return await message.reply("Owner only.")
-
+        return await message.reply("Owner only.", parse_mode="HTML")
     try:
         result = await _farmer(message).start()
     except Exception as e:
         LOGGER.error(f"[HEXA] start failed: {e}")
-        return await message.reply(f"Failed to start: {e}")
-
+        return await message.reply(f"❌ Failed to start: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
     await message.reply(
-        "HEXA farmer started.\n"
-        f"<code>{result}</code>\n"
-        f"Use /hexastop to stop, /hexastat for status."
+        f"✅ <b>HEXA farmer started.</b>\n<code>{html.escape(str(result))}</code>\nUse <code>/hexastop</code> or <code>/hexastat</code>.",
+        parse_mode="HTML",
     )
 
 
-@router.message(Command("hexastop"))
+@router.message(Command("hexastop", prefix="/!"))
 async def hexa_stop(message: Message):
     if not _is_owner(message.from_user.id):
-        return await message.reply("Owner only.")
-
+        return await message.reply("Owner only.", parse_mode="HTML")
     await _farmer(message).stop()
-    await message.reply("HEXA farmer stopped.")
+    await message.reply("🛑 HEXA farmer stopped.", parse_mode="HTML")
 
 
-@router.message(Command("hexastat"))
+@router.message(Command("hexastat", prefix="/!"))
 async def hexa_stat(message: Message):
     if not _is_owner(message.from_user.id):
-        return await message.reply("Owner only.")
-
+        return await message.reply("Owner only.", parse_mode="HTML")
     farmer = getattr(message.bot, "hexa_farmer", None)
     if farmer is None:
-        return await message.reply("Farmer not initialised.")
-
+        return await message.reply("Farmer not initialised.", parse_mode="HTML")
     st = {k: v for k, v in farmer.st.items() if k != "bad"}
     st["bad_moves"] = len(farmer.st["bad"])
     st["running"] = not farmer.st["stop"]
-
-    await message.reply(f"<code>{st}</code>")
+    await message.reply(f"<code>{html.escape(str(st))}</code>", parse_mode="HTML")
