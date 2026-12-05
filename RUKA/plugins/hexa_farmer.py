@@ -2,6 +2,7 @@ import os
 import re
 import html
 import random
+import hashlib
 import asyncio
 
 from aiogram import Router
@@ -65,14 +66,13 @@ SKIP = {
     "menu", "catch", "catch pokemon", "ev yield", "battle",
 }
 
-MOVE_LINE = re.compile(r"^([A-Za-z0-9' \-\.]+?)\s*\[([A-Za-z]+)\]\s*$")
+MOVE_LINE = re.compile(r"^([A-Za-z0-9' \-\.]+?)\s*\[([A-Za-z,\s]+)\]\s*$")
 POWER_LINE = re.compile(r"Power:\s*(\d+)")
 
 NO_EFFECT = ("doesn't affect", "does not affect", "no effect", "immune")
 BATTLE_END = (
     "fainted", "you won", "victory", "defeated", "fled", "got away",
-    "caught", "cannot hunt while battling", "battle ended",
-    "battle over", "you lost", "knocked out",
+    "caught", "battle ended", "battle over", "you lost", "knocked out",
 )
 
 
@@ -181,26 +181,34 @@ class HexaFarmer:
         return first
 
     def pick(self, message) -> tuple[int, int, str] | None:
-        text = message.text or ""
-        low = text.lower()
+        raw = getattr(message, "raw_text", None) or message.text or ""
+        low = raw.lower()
         btns = _button_coords(message)
 
-        target_type = None
+        enemy_types: list[str] = []
         moves: dict[str, tuple[str, int]] = {}
-        lines = text.splitlines()
+        lines = raw.splitlines()
+        seen_turn = False
 
         for i, line in enumerate(lines):
-            match = MOVE_LINE.match(line.strip())
+            s_line = line.strip()
+            if "current turn:" in s_line.lower():
+                seen_turn = True
+                continue
+
+            match = MOVE_LINE.match(s_line)
             if not match:
                 continue
+
             name = match.group(1).strip()
-            mtype = match.group(2).strip()
+            types = [t.strip() for t in match.group(2).split(",") if t.strip()]
             nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
             power = POWER_LINE.search(nxt)
+
             if power:
-                moves[_nz(name)] = (mtype, int(power.group(1)))
-            elif target_type is None:
-                target_type = mtype
+                moves[_nz(name)] = (types[0], int(power.group(1)))
+            elif not seen_turn and not enemy_types:
+                enemy_types = types
 
         if any(w in low for w in NO_EFFECT):
             return None
@@ -219,7 +227,9 @@ class HexaFarmer:
                 continue
 
             mtype, power = data
-            mult = CHART.get(mtype, {}).get(target_type, 1.0)
+            mult = 1.0
+            for et in enemy_types:
+                mult *= CHART.get(mtype, {}).get(et, 1.0)
             if mult == 0:
                 continue
             candidates.append((power * mult, r_idx, c_idx, label))
@@ -340,16 +350,20 @@ class HexaFarmer:
         if not message or st["stop"]:
             return
 
-        text = (message.text or "").lower()
+        raw = getattr(message, "raw_text", None) or message.text or ""
+        text = raw.lower()
         btns = _button_coords(message)
         st["last"] = self.loop.time()
 
         if any(w in text for w in NO_EFFECT) and st["mv"]:
             st["bad"].add(st["mv"])
 
-        # Battle finished
+        if "cannot hunt while battling" in text:
+            st["in_battle"] = True
+            return
+
         if any(k in text for k in BATTLE_END):
-            if any(k in text for k in ("you won", "victory", "defeated your")):
+            if any(k in text for k in ("you won", "victory", "defeated")):
                 st["wins"] += 1
             elif any(k in text for k in ("you lost", "knocked out", "fainted")):
                 st["losses"] += 1
@@ -363,7 +377,6 @@ class HexaFarmer:
         if st["busy"]:
             return
 
-        # Spawn screen -> press Battle
         battle_btn = next(((r, c, l) for r, c, l in btns if _nz(l) == "battle"), None)
         if battle_btn and "has appeared" in text:
             st["busy"] = True
@@ -375,15 +388,14 @@ class HexaFarmer:
                 st["busy"] = False
             return
 
-        # Battle screen -> pick and press a move
         if btns and ("current turn:" in text or "power:" in text):
             st["in_battle"] = True
-            signature = f"{message.id}:{len(text)}"
-            if signature == st["sig"]:
+            sig = f"{message.id}:{hashlib.md5(raw.encode()).hexdigest()[:12]}"
+            if sig == st["sig"]:
                 return
 
             st["busy"] = True
-            st["sig"] = signature
+            st["sig"] = sig
             try:
                 await asyncio.sleep(random.uniform(CLICK_MIN, CLICK_MAX))
                 chosen = self.pick(message)
