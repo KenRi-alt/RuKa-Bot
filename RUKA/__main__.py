@@ -195,6 +195,7 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
 
         if not await _is_staff(uid):
             if await is_botbanned(uid):
+                LOGGER.info(f"[GUARD] Blocked botbanned {uid}")
                 if not is_msg:
                     await event.answer("🚫 You are banned from using Ruka.", show_alert=True)
                 return
@@ -206,6 +207,7 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                 ts = [t for t in _CMD_RATE.get(uid, []) if now - t < 6] + [now]
                 _CMD_RATE[uid] = ts
                 if len(ts) > 5:
+                    LOGGER.info(f"[GUARD] Rate-limited {uid}")
                     return
 
             if is_cmd or not is_msg:
@@ -233,6 +235,7 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                 cmd = txt.split()[0].lstrip("/!").split("@")[0].lower()
                 if cmd not in ("enable", "disable", "disabled", "help", "start"):
                     if cmd in await get_disabled_cmds(chat.id) and not await is_user_admin(event.bot, chat.id, uid):
+                        LOGGER.info(f"[GUARD] Disabled cmd /{cmd} in {chat.id}")
                         if (await get_chat_settings(chat.id)).get("disable_del"):
                             try:
                                 await event.delete()
@@ -307,7 +310,7 @@ async def main():
         routers = [
             start_router, admin_router, owner_router, db_router,
             settings_router, locks_router, games_router, social_router,
-            fun_router, extra_router, ai_router,
+            fun_router, extra_router,
         ]
 
         try:
@@ -316,6 +319,9 @@ async def main():
             LOGGER.info("[PLUGIN] Loaded hexa_farmer")
         except Exception as e:
             LOGGER.warning(f"[PLUGIN] hexa_farmer skipped: {e}")
+
+        # ai_router must remain last because neuro_chat_watcher matches general text/captions
+        routers.append(ai_router)
 
         for r in routers:
             dp.include_router(r)
@@ -328,6 +334,7 @@ async def main():
                 BotCommand(command="help", description="Complete Command Guide"),
                 BotCommand(command="ruka", description="Chat with Ruka AI"),
                 BotCommand(command="imagine", description="Generate AI Art"),
+                BotCommand(command="transcribe", description="Voice Note to Text"),
                 BotCommand(command="anime", description="Search Anime"),
                 BotCommand(command="search", description="Scan Media or Search Web"),
                 BotCommand(command="shop", description="15h Gear Shop"),
