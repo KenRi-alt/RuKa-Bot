@@ -21,14 +21,14 @@ router = Router(name="hexa_farmer")
 
 TARGET_BOT = os.getenv("HEXA_BOT", "@HeXamonbot")
 HUNT_GAP = (6.0, 15.0)
-CLICK_GAP = (1.2, 3.6)
+CLICK_GAP = (1.2, 3.2)
 REST_GAP = (90, 240)
 REST_EVERY = 55
 HR_LIMIT = 48
 DAY_LIMIT = 320
 STALL_SEC = 45
+BATTLE_STALL_SEC = 22
 
-# Super-effective (2x) & immunity (0x) lookup
 EFF_2X = {
     "Fighting": {"Normal", "Ice", "Rock", "Dark", "Steel"},
     "Ground": {"Poison", "Rock", "Steel", "Fire", "Electric"},
@@ -63,8 +63,9 @@ RARE_TAGS = ("shiny", "✨", "legendary", "mythical", "ultra beast")
 NO_EFF_TAGS = ("doesn't affect", "does not affect", "no effect", "immune")
 END_TAGS = ("fainted", "you won", "victory", "defeated", "fled", "got away", "caught", "battle ended", "battle over", "you lost", "blacked out")
 
-RE_MOVE = re.compile(r"^([A-Za-z0-9' \-\.]+?)\s*\[([A-Za-z,\s]+)\]\s*$")
+RE_MOVE = re.compile(r"^(.+?)\s*\[([A-Za-z,\s]+)\]\s*$")
 RE_PWR = re.compile(r"Power:\s*(\d+)")
+RE_PD = re.compile(r"(?:💵\s*([\d,]+)|([\d,]+)\s*(?:💵|pokedollars?|pd\b))", re.I)
 
 
 def _norm(s: str | None) -> str:
@@ -109,7 +110,7 @@ class HexaFarmer:
             "running": False, "in_battle": False, "busy": False,
             "pause_rare": True, "hunts": 0, "daily": 0, "rest": 0,
             "hr_ts": 0.0, "day_ts": 0.0, "started_at": 0.0, "last_act": 0.0,
-            "wins": 0, "losses": 0, "rares": 0, "sig": "", "mv": "",
+            "wins": 0, "losses": 0, "rares": 0, "pd": 0, "sig": "", "mv": "",
             "bad": set(), "mode": "Idle", "err": "", "last_msg": "",
         }
 
@@ -301,16 +302,30 @@ class HexaFarmer:
 
     async def watchdog(self):
         while self.st["running"]:
-            await asyncio.sleep(20)
-            if not self.st["running"]:
-                break
-            if not self.st["in_battle"] and not self.st["busy"]:
-                if time.time() - self.st["last_act"] > STALL_SEC:
-                    self.st["last_act"] = time.time()
-                    self._schedule(1.0, self.hunt_loop)
+            await asyncio.sleep(15)
+            if not self.st["running"] or self.st["busy"]:
+                continue
+            idle = time.time() - self.st["last_act"]
+            if self.st["in_battle"] and idle > BATTLE_STALL_SEC:
+                # Recover stalled battles by re-reading latest @HeXamonbot message
+                try:
+                    msgs = await self.client.get_messages(self.entity, limit=2)
+                    for m in msgs:
+                        if not m.out:
+                            self.st["sig"] = ""
+                            await self._handle_message(m)
+                            break
+                except Exception as e:
+                    self.st["err"] = str(e)[:120]
+            elif not self.st["in_battle"] and idle > STALL_SEC:
+                self.st["last_act"] = time.time()
+                self._schedule(1.0, self.hunt_loop)
 
     async def on_msg(self, event):
-        msg = event.message
+        if event and event.message:
+            await self._handle_message(event.message)
+
+    async def _handle_message(self, msg):
         st = self.st
         if not msg or not st["running"]:
             return
@@ -338,6 +353,10 @@ class HexaFarmer:
                 st["losses"] += 1
             else:
                 st["wins"] += 1
+                if m_pd := RE_PD.search(raw):
+                    amt_s = (m_pd.group(1) or m_pd.group(2) or "0").replace(",", "")
+                    if amt_s.isdigit():
+                        st["pd"] += int(amt_s)
             st["in_battle"] = False
             st["sig"] = st["mv"] = ""
             st["bad"].clear()
@@ -388,7 +407,6 @@ class HexaFarmer:
                         r, c, lbl = random.choice(fb)
                         st["mv"] = _norm(lbl)
                         await self._click(msg, r, c)
-                await asyncio.sleep(random.uniform(*CLICK_GAP))
             finally:
                 st["busy"] = False
 
@@ -414,8 +432,8 @@ def _ui(f: HexaFarmer) -> tuple[str, InlineKeyboardMarkup]:
         f"🎮 <b>HeXa Auto-Farmer</b> • <b>{badge}</b>\n\n"
         f"• <b>State:</b> <code>{html.escape(s['mode'])}</code> • <b>Uptime:</b> <code>{up_str}</code>\n"
         f"• <b>Hunts:</b> <code>{s['hunts']}/{HR_LIMIT} hr</code> • <code>{s['daily']}/{DAY_LIMIT} day</code>\n"
-        f"• <b>Record:</b> <code>{s['wins']}W - {s['losses']}L</code> (<i>WR: {wr}</i>) • ✨ <b>Rares:</b> <code>{s['rares']}</code>\n"
-        f"• <b>Last Ping:</b> <code>{ago}</code> • <b>Rare Pause:</b> <code>{'ON' if s['pause_rare'] else 'OFF'}</code>"
+        f"• <b>Record:</b> <code>{s['wins']}W - {s['losses']}L</code> (<i>WR: {wr}</i>) • 💵 <b>PD:</b> <code>{s['pd']:,}</code>\n"
+        f"• ✨ <b>Rares:</b> <code>{s['rares']}</code> • <b>Last Ping:</b> <code>{ago}</code> • <b>Rare Pause:</b> <code>{'ON' if s['pause_rare'] else 'OFF'}</code>"
     )
     if s["last_msg"]:
         txt += f"\n\n<blockquote>{html.escape(s['last_msg'])}</blockquote>"
@@ -471,7 +489,7 @@ async def hexa_cb(query: CallbackQuery):
     elif act == "rare":
         f.st["pause_rare"] = not f.st["pause_rare"]
     elif act == "reset":
-        f.st.update({"wins": 0, "losses": 0, "hunts": 0, "daily": 0, "rares": 0, "err": ""})
+        f.st.update({"wins": 0, "losses": 0, "hunts": 0, "daily": 0, "rares": 0, "pd": 0, "err": ""})
 
     txt, kb = _ui(f)
     try:
