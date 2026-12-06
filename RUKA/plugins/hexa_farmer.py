@@ -14,8 +14,10 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
+from telethon.tl.types import InputPeerUser
 
 from RUKA import LOGGER, CONFIG
+from RUKA.utils.db import get_bot_config, set_bot_config
 
 router = Router(name="hexa_farmer")
 
@@ -63,7 +65,11 @@ RARE_TAGS = ("shiny", "✨", "legendary", "mythical", "ultra beast")
 CAPTCHA_TAGS = ("easy puzzle", "captcha", "verify", "human check", "which letter", "solve this")
 NO_EFF_TAGS = ("doesn't affect", "does not affect", "no effect", "immune")
 END_TAGS = ("fainted", "you won", "victory", "defeated", "fled", "got away", "caught", "battle ended", "battle over", "you lost", "blacked out")
-NUDGE_LINES = ("hm... still waiting on that puzzle~", "uff, answer the puzzle so we can resume!", "why disturb me and then leave me waiting? 😅")
+NUDGE_LINES = (
+    "hm... still waiting on that puzzle~",
+    "uff, answer the puzzle so we can resume!",
+    "why disturb me and then leave me waiting? 😅",
+)
 
 RE_MOVE = re.compile(r"^(.+?)\s*\[([A-Za-z,\s]+)\]\s*$")
 RE_PWR = re.compile(r"Power:\s*(\d+)")
@@ -127,6 +133,31 @@ class HexaFarmer:
                 raise RuntimeError("Missing API_ID, API_HASH, or TELETHON_SESSION")
             self.client = TelegramClient(StringSession(sess), aid, ah)
         return self.client
+
+    async def _resolve_target_peer(self, cl: TelegramClient):
+        """Resolves @HeXamonbot via PostgreSQL cache or dialogs—avoids ResolveUsernameRequest FloodWaits."""
+        want = TARGET_BOT.lstrip("@").lower()
+        cached = await get_bot_config("hexa_peer")
+        if cached and ":" in cached:
+            parts = cached.split(":", 2)
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].lstrip("-").isdigit():
+                c_uname = parts[2].lower() if len(parts) == 3 else want
+                if c_uname == want:
+                    return InputPeerUser(int(parts[0]), int(parts[1]))
+
+        async for dlg in cl.iter_dialogs(limit=100):
+            ent = dlg.entity
+            uname = (getattr(ent, "username", None) or "").lower()
+            if uname == want and getattr(ent, "access_hash", None) is not None:
+                await set_bot_config("hexa_peer", f"{ent.id}:{ent.access_hash}:{want}")
+                return InputPeerUser(ent.id, ent.access_hash)
+
+        # Last-resort fallback only if never chatted with target bot
+        ent = await cl.get_entity(TARGET_BOT)
+        if getattr(ent, "access_hash", None) is not None:
+            await set_bot_config("hexa_peer", f"{ent.id}:{ent.access_hash}:{want}")
+            return InputPeerUser(ent.id, ent.access_hash)
+        return ent
 
     def _schedule(self, delay: float, coro_fn, unique: bool = True):
         if not self.st["running"] or not self.loop:
@@ -237,7 +268,7 @@ class HexaFarmer:
         if not await cl.is_user_authorized():
             raise RuntimeError("TELETHON_SESSION is invalid or expired")
 
-        self.entity = await cl.get_entity(TARGET_BOT)
+        self.entity = await self._resolve_target_peer(cl)
         for h, ev in list(cl.list_event_handlers()):
             cl.remove_event_handler(h, ev)
 
@@ -254,7 +285,13 @@ class HexaFarmer:
         cl.add_event_handler(cb, events.MessageEdited(chats=self.entity))
 
         self.run_task = asyncio.create_task(cl.run_until_disconnected())
-        await self._send_cmd("/start")
+        try:
+            await self._send_cmd("/start")
+        except Exception:
+            await set_bot_config("hexa_peer", None)
+            self.entity = await self._resolve_target_peer(cl)
+            await self._send_cmd("/start")
+
         self._schedule(3.0, self.hunt_loop)
         self.watch_task = asyncio.create_task(self.watchdog())
         LOGGER.info(f"[HEXA] Started -> {TARGET_BOT}")
@@ -354,7 +391,6 @@ class HexaFarmer:
         st["last_act"] = time.time()
         st["last_msg"] = " ".join(raw.split())[:100]
 
-        # Anti-bot puzzle / CAPTCHA detected -> Pause & alert owner immediately
         if any(k in low for k in CAPTCHA_TAGS):
             await self.stop(mode_label="Paused (CAPTCHA!)")
             kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="▶️ Resume Farming", callback_data="hx_start", style="success")]])
