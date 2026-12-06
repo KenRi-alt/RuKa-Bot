@@ -60,8 +60,10 @@ NON_MOVES = {
     "back", "menu", "catch", "catch pokemon", "ev yield", "battle",
 }
 RARE_TAGS = ("shiny", "✨", "legendary", "mythical", "ultra beast")
+CAPTCHA_TAGS = ("easy puzzle", "captcha", "verify", "human check", "which letter", "solve this")
 NO_EFF_TAGS = ("doesn't affect", "does not affect", "no effect", "immune")
 END_TAGS = ("fainted", "you won", "victory", "defeated", "fled", "got away", "caught", "battle ended", "battle over", "you lost", "blacked out")
+NUDGE_LINES = ("hm... still waiting on that puzzle~", "uff, answer the puzzle so we can resume!", "why disturb me and then leave me waiting? 😅")
 
 RE_MOVE = re.compile(r"^(.+?)\s*\[([A-Za-z,\s]+)\]\s*$")
 RE_PWR = re.compile(r"Power:\s*(\d+)")
@@ -105,11 +107,13 @@ class HexaFarmer:
         self.owner_chat: int | None = None
         self.watch_task: asyncio.Task | None = None
         self.run_task: asyncio.Task | None = None
+        self.nudge_task: asyncio.Task | None = None
         self.timers: set[asyncio.TimerHandle] = set()
         self.st = {
             "running": False, "in_battle": False, "busy": False,
             "pause_rare": True, "hunts": 0, "daily": 0, "rest": 0,
-            "hr_ts": 0.0, "day_ts": 0.0, "started_at": 0.0, "last_act": 0.0,
+            "hr_ts": 0.0, "day_ts": 0.0, "started_at": 0.0,
+            "last_act": 0.0, "last_hunt_ts": 0.0,
             "wins": 0, "losses": 0, "rares": 0, "pd": 0, "sig": "", "mv": "",
             "bad": set(), "mode": "Idle", "err": "", "last_msg": "",
         }
@@ -124,9 +128,11 @@ class HexaFarmer:
             self.client = TelegramClient(StringSession(sess), aid, ah)
         return self.client
 
-    def _schedule(self, delay: float, coro_fn):
+    def _schedule(self, delay: float, coro_fn, unique: bool = True):
         if not self.st["running"] or not self.loop:
             return
+        if unique:
+            self._clear_timers()
         box = []
 
         def _go():
@@ -144,13 +150,22 @@ class HexaFarmer:
             h.cancel()
         self.timers.clear()
 
-    async def _notify_owner(self, text_html: str):
+    async def _notify_owner(self, text_html: str, kb: InlineKeyboardMarkup = None):
         cid = self.owner_chat or next(iter(CONFIG.OWNER_LIST or []), None)
         if cid:
             try:
-                await self.bot.send_message(cid, text_html, parse_mode="HTML")
+                await self.bot.send_message(cid, text_html, reply_markup=kb, parse_mode="HTML")
             except Exception:
                 pass
+
+    async def _delayed_nudge(self):
+        try:
+            await asyncio.sleep(25)
+            if not self.st["running"] and "CAPTCHA" in self.st["mode"]:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="▶️ Resume Farming", callback_data="hx_start", style="success")]])
+                await self._notify_owner(f"🌸 <i>{random.choice(NUDGE_LINES)}</i>", kb=kb)
+        except asyncio.CancelledError:
+            pass
 
     async def _send_cmd(self, text: str):
         for i in range(0, len(text), 4096):
@@ -244,16 +259,16 @@ class HexaFarmer:
         self.watch_task = asyncio.create_task(self.watchdog())
         LOGGER.info(f"[HEXA] Started -> {TARGET_BOT}")
 
-    async def stop(self):
+    async def stop(self, mode_label: str = "Stopped"):
         self.st["running"] = False
         self.st["in_battle"] = False
         self.st["busy"] = False
-        self.st["mode"] = "Stopped"
+        self.st["mode"] = mode_label
         self._clear_timers()
-        for t in (self.watch_task, self.run_task):
+        for t in (self.watch_task, self.run_task, self.nudge_task):
             if t and not t.done():
                 t.cancel()
-        self.watch_task = self.run_task = None
+        self.watch_task = self.run_task = self.nudge_task = None
         if self.client:
             try:
                 await self.client.disconnect()
@@ -274,12 +289,16 @@ class HexaFarmer:
         if self.st["in_battle"] or self.st["busy"]:
             self._schedule(random.uniform(*HUNT_GAP), self.hunt_loop)
             return
+        if now - self.st["last_hunt_ts"] < HUNT_GAP[0]:
+            self._schedule(HUNT_GAP[0], self.hunt_loop)
+            return
         if self.st["hunts"] >= HR_LIMIT or self.st["daily"] >= DAY_LIMIT:
             rem = max(1, int((3600 - (now - self.st["hr_ts"])) // 60)) if self.st["hunts"] >= HR_LIMIT else 60
             self.st["mode"] = f"Cap Wait ({rem}m)"
             self._schedule(60.0, self.hunt_loop)
             return
 
+        self.st["last_hunt_ts"] = now
         self.st["hunts"] += 1
         self.st["daily"] += 1
         self.st["rest"] += 1
@@ -307,7 +326,6 @@ class HexaFarmer:
                 continue
             idle = time.time() - self.st["last_act"]
             if self.st["in_battle"] and idle > BATTLE_STALL_SEC:
-                # Recover stalled battles by re-reading latest @HeXamonbot message
                 try:
                     msgs = await self.client.get_messages(self.entity, limit=2)
                     for m in msgs:
@@ -336,6 +354,17 @@ class HexaFarmer:
         st["last_act"] = time.time()
         st["last_msg"] = " ".join(raw.split())[:100]
 
+        # Anti-bot puzzle / CAPTCHA detected -> Pause & alert owner immediately
+        if any(k in low for k in CAPTCHA_TAGS):
+            await self.stop(mode_label="Paused (CAPTCHA!)")
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="▶️ Resume Farming", callback_data="hx_start", style="success")]])
+            await self._notify_owner(
+                f"🧩 <b>HeXa Verification Detected!</b>\nAnswer in @HeXamonbot, then tap <b>Resume</b>:\n\n<blockquote>{html.escape(raw[:400])}</blockquote>",
+                kb=kb,
+            )
+            self.nudge_task = asyncio.create_task(self._delayed_nudge())
+            return
+
         if any(w in low for w in NO_EFF_TAGS) and st["mv"]:
             st["bad"].add(st["mv"])
 
@@ -361,7 +390,7 @@ class HexaFarmer:
             st["sig"] = st["mv"] = ""
             st["bad"].clear()
             st["mode"] = "Hunting"
-            self._schedule(random.uniform(4.0, 9.0), self.hunt_loop)
+            self._schedule(random.uniform(4.5, 9.5), self.hunt_loop)
             return
 
         if st["busy"]:
@@ -371,11 +400,10 @@ class HexaFarmer:
         if b_btn and "has appeared" in low:
             if any(k in low for k in RARE_TAGS):
                 st["rares"] += 1
-                await self._notify_owner(f"✨ <b>Rare Spawn Detected!</b>\n<blockquote>{html.escape(raw[:300])}</blockquote>")
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="▶️ Resume Farming", callback_data="hx_start", style="success")]])
+                await self._notify_owner(f"✨ <b>Rare Spawn Detected!</b>\n<blockquote>{html.escape(raw[:300])}</blockquote>", kb=kb if st["pause_rare"] else None)
                 if st["pause_rare"]:
-                    st["mode"] = "Paused (Rare!)"
-                    st["running"] = False
-                    self._clear_timers()
+                    await self.stop(mode_label="Paused (Rare!)")
                     return
             st["busy"] = st["in_battle"] = True
             st["mode"] = "In Battle"
