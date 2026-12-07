@@ -16,7 +16,7 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
-from telethon.tl.types import InputPeerUser
+from telethon.tl.types import InputPeerUser, User
 
 from RUKA import LOGGER, CONFIG
 from RUKA.utils.db import get_bot_config, set_bot_config
@@ -24,6 +24,8 @@ from RUKA.utils.db import get_bot_config, set_bot_config
 router = Router(name="legends_auto")
 
 LEGENDS_BOT = os.getenv("LEGENDS_BOT", "@AnimeLegendsBot").strip() or "@AnimeLegendsBot"
+PEER_CFG_KEY = "legends_bot_peer_v2"
+
 HUNT_GAP = (2.8, 5.5)
 CLICK_GAP = (0.7, 1.8)
 REST_GAP = (35, 75)
@@ -142,7 +144,7 @@ class LegendsFarmer:
         return TelegramClient(StringSession(sess), aid, ah), True
 
     async def _resolve_target(self, cl: TelegramClient):
-        cached = await get_bot_config("legends_peer")
+        cached = await get_bot_config(PEER_CFG_KEY)
         if cached and ":" in cached:
             u_s, a_s = cached.split(":", 1)
             if u_s.isdigit() and a_s.lstrip("-").isdigit():
@@ -150,19 +152,22 @@ class LegendsFarmer:
                 return InputPeerUser(uid, int(a_s)), uid
 
         want_u = LEGENDS_BOT.lstrip("@").lower()
-        async for dlg in cl.iter_dialogs(limit=200):
+        async for dlg in cl.iter_dialogs(limit=250):
             ent = dlg.entity
+            if not isinstance(ent, User) or not getattr(ent, "bot", False):
+                continue
             uname = (getattr(ent, "username", None) or "").lower()
-            title = (getattr(dlg, "name", None) or getattr(ent, "first_name", None) or "").lower()
-            if uname == want_u or "anime legends" in title:
+            if uname == want_u:
                 if getattr(ent, "access_hash", None):
-                    await set_bot_config("legends_peer", f"{ent.id}:{ent.access_hash}")
+                    await set_bot_config(PEER_CFG_KEY, f"{ent.id}:{ent.access_hash}")
                     return InputPeerUser(ent.id, ent.access_hash), ent.id
                 return ent, ent.id
 
         ent = await cl.get_entity(LEGENDS_BOT)
+        if not isinstance(ent, User) or not getattr(ent, "bot", False):
+            raise RuntimeError(f"{LEGENDS_BOT} is not a bot account")
         if getattr(ent, "access_hash", None):
-            await set_bot_config("legends_peer", f"{ent.id}:{ent.access_hash}")
+            await set_bot_config(PEER_CFG_KEY, f"{ent.id}:{ent.access_hash}")
         return ent, ent.id
 
     def _schedule(self, delay: float, fn, unique: bool = True):
@@ -382,7 +387,7 @@ class LegendsFarmer:
 
     async def _handle_message(self, msg):
         st = self.st
-        if not msg or not st["running"]:
+        if not msg or not st["running"] or not getattr(msg, "is_private", True):
             return
 
         raw = getattr(msg, "raw_text", None) or msg.text or ""
@@ -407,7 +412,6 @@ class LegendsFarmer:
             self._schedule(4.0, self.hunt_loop)
             return
 
-        # 1. Battle Over checked FIRST (regardless of buttons)
         if "the hunt is over" in low or "was defeated" in low or "you lost" in low or "you were defeated" in low:
             is_loss = ("you lost" in low or "you were defeated" in low or "all your" in low) and "was defeated" not in low
             if is_loss:
@@ -428,7 +432,6 @@ class LegendsFarmer:
             self._schedule(random.uniform(2.5, 5.0), self.hunt_loop)
             return
 
-        # 2. Spawn card -> Fight button
         fight_btn = next(((r, c, l) for r, c, l in btns if "fight" in _norm(l) and "flee" not in _norm(l)), None)
         if fight_btn:
             st["busy"] = st["in_battle"] = True
@@ -440,7 +443,6 @@ class LegendsFarmer:
                 st["busy"] = False
             return
 
-        # 3. Active battle screen (moves or Swap)
         if btns and ("let the battle decide" in low or "power:" in low or "accuracy:" in low or any(_norm(l) == "flee" for _, _, l in btns)):
             st["in_battle"] = True
             st["mode"] = "In Battle"
@@ -457,7 +459,6 @@ class LegendsFarmer:
                     st["mv"] = _norm(lbl)
                     await self._click(msg, r, c)
                 else:
-                    # Try non-skip buttons or Swap if fainted
                     fb = [(r, c, l) for r, c, l in btns if not _is_skip(l)]
                     if not fb:
                         fb = [(r, c, l) for r, c, l in btns if _norm(l).startswith("swap")]
@@ -469,7 +470,6 @@ class LegendsFarmer:
                 st["busy"] = False
             return
 
-        # 4. Character swap selection screen
         if btns and ("choose" in low or "select" in low or "switch" in low) and st["in_battle"]:
             fb = [(r, c, l) for r, c, l in btns if not _is_skip(l)]
             if fb:
@@ -505,71 +505,4 @@ def _ui(f: LegendsFarmer) -> tuple[str, InlineKeyboardMarkup]:
         f"• <b>Record:</b> <code>{s['wins']}W - {s['losses']}L</code> (<i>WR: {wr}</i>) • ⭐ <b>EXP:</b> <code>{s['exp']:,}</code>\n"
         f"• <b>Loot:</b> 🪙 <code>{s['gold']:,}</code> • 💎 <code>{s['gems']:,}</code> • 🗝️ <code>{s['keys']:,}</code> • 🎟️ <code>{s['tickets']:,}</code> • 🍭 <code>{s['lollipops']:,}</code>\n"
         f"• <b>Last Ping:</b> <code>{ago}</code>"
-    )
-    if s["last_msg"]:
-        txt += f"\n\n<blockquote>{html.escape(s['last_msg'])}</blockquote>"
-    if s["err"]:
-        txt += f"\n⚠️ <code>{html.escape(s['err'])}</code>"
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🛑 Stop" if s["running"] else "▶️ Start", callback_data="lgd_stop" if s["running"] else "lgd_start", style="danger" if s["running"] else "success"),
-            InlineKeyboardButton(text="🔄 Refresh", callback_data="lgd_stat", style="primary"),
-        ],
-        [
-            InlineKeyboardButton(text="⚡ Hunt Now", callback_data="lgd_hunt", style="primary"),
-            InlineKeyboardButton(text="🧹 Reset Stats", callback_data="lgd_reset", style="danger"),
-        ],
-    ])
-    return txt, kb
-
-
-@router.message(Command("lega", "legastop", "legastat", "legends", "legendsstop", "legendsstat", prefix="/!"))
-async def legends_cmds(message: Message):
-    if not _is_owner(message.from_user.id):
-        return await message.reply("💢 Owner ID only!", parse_mode="HTML")
-    cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
-    f = _get_legends(message.bot)
-    await f.load_db()
-
-    if cmd in ("lega", "legends"):
-        try:
-            await f.start(owner_id=message.from_user.id)
-        except Exception as e:
-            return await message.reply(f"❌ Failed: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
-    elif cmd in ("legastop", "legendsstop"):
-        await f.stop()
-
-    txt, kb = _ui(f)
-    await message.reply(txt, reply_markup=kb, parse_mode="HTML")
-
-
-@router.callback_query(F.data.startswith("lgd_"))
-async def legends_cb(query: CallbackQuery):
-    if not _is_owner(query.from_user.id):
-        return await query.answer("❌ Owner ID only!", show_alert=True)
-    act = query.data.split("_", 1)[1]
-    f = _get_legends(query.bot)
-    await f.load_db()
-
-    if act == "start":
-        try:
-            await f.start(owner_id=query.from_user.id)
-        except Exception as e:
-            return await query.answer(str(e)[:180], show_alert=True)
-    elif act == "stop":
-        await f.stop()
-    elif act == "hunt":
-        if not f.st["running"]:
-            return await query.answer("▶️ Start /lega first!", show_alert=True)
-        asyncio.create_task(f.hunt_loop(force=True))
-    elif act == "reset":
-        f.st.update({"wins": 0, "losses": 0, "hunts": 0, "daily": 0, "gold": 0, "exp": 0, "keys": 0, "tickets": 0, "lollipops": 0, "gems": 0, "err": ""})
-        await f.save_db()
-
-    txt, kb = _ui(f)
-    try:
-        await query.message.edit_text(txt, reply_markup=kb, parse_mode="HTML")
-    except TelegramBadRequest:
-        pass
-    await query.answer()
+    
