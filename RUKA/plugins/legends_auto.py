@@ -68,7 +68,13 @@ def _is_owner(uid: int | None) -> bool:
 
 
 def _coords(msg) -> list[tuple[int, int, str]]:
-    return [(r, c, txt) for r, row in enumerate(msg.buttons or []) for c, b in enumerate(row) if (txt := (b.text or "").strip())]
+    out = []
+    for r, row in enumerate(msg.buttons or []):
+        for c, b in enumerate(row):
+            txt = (b.text or "").strip()
+            if txt:
+                out.append((r, c, txt))
+    return out
 
 
 def _is_skip(lbl: str) -> bool:
@@ -505,4 +511,71 @@ def _ui(f: LegendsFarmer) -> tuple[str, InlineKeyboardMarkup]:
         f"• <b>Record:</b> <code>{s['wins']}W - {s['losses']}L</code> (<i>WR: {wr}</i>) • ⭐ <b>EXP:</b> <code>{s['exp']:,}</code>\n"
         f"• <b>Loot:</b> 🪙 <code>{s['gold']:,}</code> • 💎 <code>{s['gems']:,}</code> • 🗝️ <code>{s['keys']:,}</code> • 🎟️ <code>{s['tickets']:,}</code> • 🍭 <code>{s['lollipops']:,}</code>\n"
         f"• <b>Last Ping:</b> <code>{ago}</code>"
-    
+    )
+    if s["last_msg"]:
+        txt += f"\n\n<blockquote>{html.escape(s['last_msg'])}</blockquote>"
+    if s["err"]:
+        txt += f"\n⚠️ <code>{html.escape(s['err'])}</code>"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🛑 Stop" if s["running"] else "▶️ Start", callback_data="lgd_stop" if s["running"] else "lgd_start", style="danger" if s["running"] else "success"),
+            InlineKeyboardButton(text="🔄 Refresh", callback_data="lgd_stat", style="primary"),
+        ],
+        [
+            InlineKeyboardButton(text="⚡ Hunt Now", callback_data="lgd_hunt", style="primary"),
+            InlineKeyboardButton(text="🧹 Reset Stats", callback_data="lgd_reset", style="danger"),
+        ],
+    ])
+    return txt, kb
+
+
+@router.message(Command("lega", "legastop", "legastat", "legends", "legendsstop", "legendsstat", prefix="/!"))
+async def legends_cmds(message: Message):
+    if not _is_owner(message.from_user.id):
+        return await message.reply("💢 Owner ID only!", parse_mode="HTML")
+    cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
+    f = _get_legends(message.bot)
+    await f.load_db()
+
+    if cmd in ("lega", "legends"):
+        try:
+            await f.start(owner_id=message.from_user.id)
+        except Exception as e:
+            return await message.reply(f"❌ Failed: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+    elif cmd in ("legastop", "legendsstop"):
+        await f.stop()
+
+    txt, kb = _ui(f)
+    await message.reply(txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("lgd_"))
+async def legends_cb(query: CallbackQuery):
+    if not _is_owner(query.from_user.id):
+        return await query.answer("❌ Owner ID only!", show_alert=True)
+    act = query.data.split("_", 1)[1]
+    f = _get_legends(query.bot)
+    await f.load_db()
+
+    if act == "start":
+        try:
+            await f.start(owner_id=query.from_user.id)
+        except Exception as e:
+            return await query.answer(str(e)[:180], show_alert=True)
+    elif act == "stop":
+        await f.stop()
+    elif act == "hunt":
+        if not f.st["running"]:
+            return await query.answer("▶️ Start /lega first!", show_alert=True)
+        asyncio.create_task(f.hunt_loop(force=True))
+    elif act == "reset":
+        f.st.update({"wins": 0, "losses": 0, "hunts": 0, "daily": 0, "gold": 0, "exp": 0, "keys": 0, "tickets": 0, "lollipops": 0, "gems": 0, "err": ""})
+        await f.save_db()
+
+    txt, kb = _ui(f)
+    try:
+        await query.message.edit_text(txt, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest:
+        pass
+    await query.answer()
