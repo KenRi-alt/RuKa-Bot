@@ -27,6 +27,7 @@ from RUKA.utils.db import (
     is_real_user,
     is_real_user_id,
     get_bot_config,
+    set_bot_config,
     is_botbanned,
     is_gbanned,
     get_all_staff,
@@ -38,7 +39,7 @@ from RUKA.utils.db import (
 from RUKA.utils.perms import is_user_admin
 
 
-class _BoundedMap(OrderedDict):
+class _TinyWindow(OrderedDict):
     def __init__(self, cap: int):
         super().__init__()
         self.cap = cap
@@ -51,15 +52,13 @@ class _BoundedMap(OrderedDict):
             self.popitem(last=False)
 
 
-_SEEN_USERS = _BoundedMap(2500)
-_SEEN_CHATS = _BoundedMap(1000)
-_CMD_RATE = _BoundedMap(1000)
-_ERR_DEDUP = _BoundedMap(100)
+# Only ephemeral 6-30m throttles in RAM; users, chats, stats & telemetry persist to PostgreSQL
+_SEEN_USERS = _TinyWindow(1500)
+_SEEN_CHATS = _TinyWindow(600)
+_CMD_RATE = _TinyWindow(500)
+_ERR_DEDUP = _TinyWindow(80)
 _BOT_USERNAME = "RuukaChan_bot"
-
-
-def _as_iter(val) -> list:
-    return list(val) if isinstance(val, (list, tuple, set)) else []
+_CMD_COUNTER = 0
 
 
 def _anilist_callback_html(bot_username: str) -> str:
@@ -138,6 +137,9 @@ async def keep_alive():
             try:
                 async with session.get(url) as resp:
                     LOGGER.info(f"[KEEP-ALIVE] {url} -> {resp.status}")
+                if _CMD_COUNTER > 0:
+                    prev = int(await get_bot_config("total_cmds", "0") or 0)
+                    await set_bot_config("total_cmds", str(prev + _CMD_COUNTER))
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -146,7 +148,7 @@ async def keep_alive():
 
 async def _is_staff(uid: int) -> bool:
     for grp in (CONFIG.OWNER_LIST, CONFIG.DEV_LIST, CONFIG.SUDO_LIST):
-        if uid in _as_iter(grp):
+        if isinstance(grp, (list, tuple, set)) and uid in grp:
             return True
     try:
         return uid in (await get_all_staff())
@@ -155,6 +157,7 @@ async def _is_staff(uid: int) -> bool:
 
 
 async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
+    global _CMD_COUNTER
     is_msg = isinstance(event, Message)
     chat = event.chat if is_msg else event.message.chat
 
@@ -168,6 +171,7 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
     uid = user.id
     now = time.time()
 
+    # Persist real users & groups directly to PostgreSQL directories (throttled 30m)
     if is_real_user(user) and now - _SEEN_USERS.get(uid, 0) > 1800:
         _SEEN_USERS[uid] = now
         asyncio.create_task(cache_user(user))
@@ -185,17 +189,13 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                 try:
                     await event.bot.ban_chat_member(chat.id, uid)
                     if is_msg:
-                        await event.answer(
-                            f"🌐 <b>GBanned User Removed:</b> {html.escape(user.full_name)} (<code>{html.escape(gr)}</code>)",
-                            parse_mode="HTML",
-                        )
+                        await event.answer(f"🌐 <b>GBanned User Removed:</b> {html.escape(user.full_name)} (<code>{html.escape(gr)}</code>)", parse_mode="HTML")
                 except Exception:
                     pass
                 return
 
         if not await _is_staff(uid):
             if await is_botbanned(uid):
-                LOGGER.info(f"[GUARD] Blocked botbanned {uid}")
                 if not is_msg:
                     await event.answer("🚫 You are banned from using Ruka.", show_alert=True)
                 return
@@ -207,7 +207,6 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                 ts = [t for t in _CMD_RATE.get(uid, []) if now - t < 6] + [now]
                 _CMD_RATE[uid] = ts
                 if len(ts) > 5:
-                    LOGGER.info(f"[GUARD] Rate-limited {uid}")
                     return
 
             if is_cmd or not is_msg:
@@ -235,7 +234,6 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                 cmd = txt.split()[0].lstrip("/!").split("@")[0].lower()
                 if cmd not in ("enable", "disable", "disabled", "help", "start"):
                     if cmd in await get_disabled_cmds(chat.id) and not await is_user_admin(event.bot, chat.id, uid):
-                        LOGGER.info(f"[GUARD] Disabled cmd /{cmd} in {chat.id}")
                         if (await get_chat_settings(chat.id)).get("disable_del"):
                             try:
                                 await event.delete()
@@ -244,6 +242,9 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                         return
     except Exception:
         pass
+
+    if is_msg and (event.text or "").startswith(("/", "!")):
+        _CMD_COUNTER += 1
 
     res = await handler(event, data)
 
@@ -264,6 +265,7 @@ async def main():
     db_status = "✅ Connected"
     try:
         await get_pool()
+        await set_bot_config("last_boot_ts", str(int(time.time())))
         LOGGER.info("[DB] PostgreSQL pool pre-warmed!")
     except Exception as e:
         db_status = f"⚠️ {e}"
@@ -275,6 +277,10 @@ async def main():
     try:
         me = await bot.get_me()
         _BOT_USERNAME = me.username or _BOT_USERNAME
+        try:
+            await set_bot_config("bot_username", _BOT_USERNAME)
+        except Exception:
+            pass
 
         dp = Dispatcher()
         dp.message.outer_middleware(guard_middleware)
@@ -289,6 +295,10 @@ async def main():
             if now - _ERR_DEDUP.get(ehash, 0) < 60:
                 return
             _ERR_DEDUP[ehash] = now
+            try:
+                await set_bot_config("last_error", err[-400:])
+            except Exception:
+                pass
             if CONFIG.LOGS_CHANNEL:
                 try:
                     await bot.send_message(CONFIG.LOGS_CHANNEL, f"🚨 <b>Error Telemetry:</b>\n<pre><code>{html.escape(err)}</code></pre>", parse_mode="HTML")
@@ -313,14 +323,18 @@ async def main():
             fun_router, extra_router,
         ]
 
-        try:
-            from RUKA.plugins.hexa_farmer import router as hexa_router
-            routers.append(hexa_router)
-            LOGGER.info("[PLUGIN] Loaded hexa_farmer")
-        except Exception as e:
-            LOGGER.warning(f"[PLUGIN] hexa_farmer skipped: {e}")
+        for mod_name, label in (
+            ("RUKA.plugins.hexa_farmer", "hexa_farmer"),
+            ("RUKA.plugins.legends_auto", "legends_auto"),
+        ):
+            try:
+                mod = __import__(mod_name, fromlist=["router"])
+                routers.append(mod.router)
+                LOGGER.info(f"[PLUGIN] Loaded {label}")
+            except Exception as e:
+                LOGGER.warning(f"[PLUGIN] {label} skipped: {e}")
 
-        # ai_router must remain last because neuro_chat_watcher matches general text/captions
+        # ai_router stays last so neuro_chat_watcher never intercepts commands
         routers.append(ai_router)
 
         for r in routers:
@@ -336,10 +350,11 @@ async def main():
                 BotCommand(command="imagine", description="Generate AI Art"),
                 BotCommand(command="transcribe", description="Voice Note to Text"),
                 BotCommand(command="anime", description="Search Anime"),
-                BotCommand(command="search", description="Scan Media or Search Web"),
+                BotCommand(command="search", description="Google Lens / Web Search"),
+                BotCommand(command="cat", description="Upload Media to Catbox"),
                 BotCommand(command="shop", description="15h Gear Shop"),
                 BotCommand(command="info", description="Your ELITE Trainer Card"),
-                BotCommand(command="connect", description="Connect a Group to Manage"),
+                BotCommand(command="connect", description="Connect a Group"),
             ], scope=BotCommandScopeAllPrivateChats())
             await bot.set_my_commands([
                 BotCommand(command="help", description="Command Guide"),
@@ -349,14 +364,15 @@ async def main():
                 BotCommand(command="boss", description="Summon Raid Boss"),
                 BotCommand(command="shop", description="15h Gear Shop"),
                 BotCommand(command="anime", description="Search Anime"),
-                BotCommand(command="search", description="Reverse Image / Web Scan"),
+                BotCommand(command="search", description="Google Lens / Web Scan"),
+                BotCommand(command="cat", description="Upload Media to Catbox"),
                 BotCommand(command="ruka", description="Talk to Ruka AI"),
                 BotCommand(command="info", description="Trainer & Social Card"),
             ], scope=BotCommandScopeAllGroupChats())
         except Exception:
             pass
 
-        LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - Global HTML + Directory Guard Active!)")
+        LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - DB-Backed + Global HTML Active!)")
 
         for cid in {CONFIG.LOGS_CHANNEL, CONFIG.SUPPORT_CHAT_ID}:
             if cid:
@@ -386,12 +402,13 @@ async def main():
         traceback.print_exc()
         raise
     finally:
-        farmer = getattr(bot, "hexa_farmer", None)
-        if farmer:
-            try:
-                await farmer.stop()
-            except Exception:
-                pass
+        for attr in ("hexa_farmer", "legends_farmer"):
+            obj = getattr(bot, attr, None)
+            if obj:
+                try:
+                    await obj.stop()
+                except Exception:
+                    pass
         if ka_task:
             ka_task.cancel()
         if web_runner:
