@@ -23,7 +23,7 @@ from RUKA.utils.db import get_bot_config, set_bot_config
 
 router = Router(name="legends_auto")
 
-LEGENDS_BOT = os.getenv("LEGENDS_BOT", "").strip()
+LEGENDS_BOT = os.getenv("LEGENDS_BOT", "@AnimeLegendsBot").strip() or "@AnimeLegendsBot"
 HUNT_GAP = (2.8, 5.5)
 CLICK_GAP = (0.7, 1.8)
 REST_GAP = (35, 75)
@@ -39,6 +39,7 @@ SKIP_BTNS = {
 }
 NO_EFF_TAGS = ("no effect", "doesn't affect", "does not affect", "immune")
 LIMIT_TAGS = ("daily limit", "limit reached", "no hunts left", "0 left", "used 1500 / 1500")
+COOLDOWN_TAGS = ("please wait", "cooldown", "slow down", "try again in")
 
 RE_MOVE = re.compile(r"^(?:[^\wA-Za-z]+\s*)?(.+?)\s*\[([A-Za-z,\s/]+)\]\s*$")
 RE_STAT = re.compile(r"Power:\s*(\d+)\s*,\s*Accuracy:\s*(\d+)", re.I)
@@ -89,6 +90,7 @@ class LegendsFarmer:
         self.client: TelegramClient | None = None
         self.owns_client = False
         self.entity = None
+        self.peer_id: int | None = None
         self.owner_chat: int | None = None
         self.watch_task: asyncio.Task | None = None
         self.run_task: asyncio.Task | None = None
@@ -144,21 +146,24 @@ class LegendsFarmer:
         if cached and ":" in cached:
             u_s, a_s = cached.split(":", 1)
             if u_s.isdigit() and a_s.lstrip("-").isdigit():
-                return InputPeerUser(int(u_s), int(a_s))
+                uid = int(u_s)
+                return InputPeerUser(uid, int(a_s)), uid
 
         want_u = LEGENDS_BOT.lstrip("@").lower()
-        async for dlg in cl.iter_dialogs(limit=100):
+        async for dlg in cl.iter_dialogs(limit=200):
             ent = dlg.entity
             uname = (getattr(ent, "username", None) or "").lower()
             title = (getattr(dlg, "name", None) or getattr(ent, "first_name", None) or "").lower()
-            if (want_u and uname == want_u) or ("anime legends" in title):
+            if uname == want_u or "anime legends" in title:
                 if getattr(ent, "access_hash", None):
                     await set_bot_config("legends_peer", f"{ent.id}:{ent.access_hash}")
-                    return InputPeerUser(ent.id, ent.access_hash)
-                return ent
-        if LEGENDS_BOT:
-            return await cl.get_entity(LEGENDS_BOT)
-        raise RuntimeError("Open 'Anime Legends' once in Telegram or set LEGENDS_BOT.")
+                    return InputPeerUser(ent.id, ent.access_hash), ent.id
+                return ent, ent.id
+
+        ent = await cl.get_entity(LEGENDS_BOT)
+        if getattr(ent, "access_hash", None):
+            await set_bot_config("legends_peer", f"{ent.id}:{ent.access_hash}")
+        return ent, ent.id
 
     def _schedule(self, delay: float, fn, unique: bool = True):
         if not self.st["running"] or not self.loop:
@@ -182,7 +187,24 @@ class LegendsFarmer:
             h.cancel()
         self.timers.clear()
 
+    async def _ensure_connected(self):
+        if not self.client or not self.client.is_connected():
+            cl, owns = self._acquire_client()
+            self.client, self.owns_client = cl, owns
+            if not cl.is_connected():
+                await cl.connect()
+            if self.cb:
+                try:
+                    cl.remove_event_handler(self.cb)
+                except Exception:
+                    pass
+                cl.add_event_handler(self.cb, events.NewMessage(chats=self.peer_id, incoming=True))
+                cl.add_event_handler(self.cb, events.MessageEdited(chats=self.peer_id))
+            if owns and (not self.run_task or self.run_task.done()):
+                self.run_task = asyncio.create_task(cl.run_until_disconnected())
+
     async def _send(self, text: str):
+        await self._ensure_connected()
         await self.client.send_message(self.entity, text)
 
     async def _click(self, msg, r: int, c: int):
@@ -237,7 +259,7 @@ class LegendsFarmer:
         if not await cl.is_user_authorized():
             raise RuntimeError("TELETHON_SESSION is invalid or expired")
 
-        self.entity = await self._resolve_target(cl)
+        self.entity, self.peer_id = await self._resolve_target(cl)
         now = time.time()
         self.st.update({
             "running": True, "in_battle": False, "busy": False,
@@ -247,15 +269,15 @@ class LegendsFarmer:
         self.st["bad"].clear()
 
         self.cb = lambda ev: asyncio.create_task(self.on_msg(ev))
-        cl.add_event_handler(self.cb, events.NewMessage(chats=self.entity, incoming=True))
-        cl.add_event_handler(self.cb, events.MessageEdited(chats=self.entity))
+        cl.add_event_handler(self.cb, events.NewMessage(chats=self.peer_id, incoming=True))
+        cl.add_event_handler(self.cb, events.MessageEdited(chats=self.peer_id))
 
         if owns:
             self.run_task = asyncio.create_task(cl.run_until_disconnected())
 
-        self._schedule(1.5, self.hunt_loop)
+        self._schedule(1.2, self.hunt_loop)
         self.watch_task = asyncio.create_task(self.watchdog())
-        LOGGER.info("[LEGENDS] Auto-farmer started")
+        LOGGER.info(f"[LEGENDS] Started -> {LEGENDS_BOT} ({self.peer_id})")
 
     async def stop(self, mode_label: str = "Stopped"):
         self.st["running"] = False
@@ -285,7 +307,7 @@ class LegendsFarmer:
                 pass
         self.client = None
 
-    async def hunt_loop(self):
+    async def hunt_loop(self, force: bool = False):
         if not self.st["running"]:
             return
         now, today = time.time(), _today()
@@ -296,10 +318,10 @@ class LegendsFarmer:
         if self.st["day_key"] != today:
             self.st["day_key"], self.st["daily"] = today, 0
 
-        if self.st["in_battle"] or self.st["busy"]:
+        if (self.st["in_battle"] or self.st["busy"]) and not force:
             self._schedule(random.uniform(*HUNT_GAP), self.hunt_loop)
             return
-        if now - self.st["last_hunt_ts"] < HUNT_GAP[0]:
+        if not force and now - self.st["last_hunt_ts"] < HUNT_GAP[0]:
             self._schedule(HUNT_GAP[0], self.hunt_loop)
             return
         if self.st["hunts"] >= HR_LIMIT or self.st["daily"] >= DAY_LIMIT:
@@ -333,6 +355,11 @@ class LegendsFarmer:
         while self.st["running"]:
             await asyncio.sleep(12)
             if not self.st["running"] or self.st["busy"]:
+                continue
+            try:
+                await self._ensure_connected()
+            except Exception as e:
+                self.st["err"] = str(e)[:120]
                 continue
             idle = time.time() - self.st["last_act"]
             if self.st["in_battle"] and idle > BATTLE_STALL_SEC:
@@ -375,44 +402,14 @@ class LegendsFarmer:
         if any(w in low for w in NO_EFF_TAGS) and st["mv"]:
             st["bad"].add(st["mv"])
 
-        fight_btn = next(((r, c, l) for r, c, l in btns if _norm(l) == "fight"), None)
-        if fight_btn:
-            st["busy"] = st["in_battle"] = True
-            st["mode"] = "In Battle"
-            try:
-                await asyncio.sleep(random.uniform(*CLICK_GAP))
-                await self._click(msg, fight_btn[0], fight_btn[1])
-            finally:
-                st["busy"] = False
+        if any(k in low for k in COOLDOWN_TAGS) and not btns:
+            st["in_battle"] = False
+            self._schedule(4.0, self.hunt_loop)
             return
 
-        if btns and ("let the battle decide" in low or "power:" in low or "accuracy:" in low or any(_norm(l) == "flee" for _, _, l in btns)):
-            st["in_battle"] = True
-            st["mode"] = "In Battle"
-            sig = f"{msg.id}:{hashlib.md5(raw.encode()).hexdigest()[:12]}"
-            if sig == st["sig"]:
-                return
-            st["busy"] = True
-            st["sig"] = sig
-            try:
-                await asyncio.sleep(random.uniform(*CLICK_GAP))
-                pick = self._pick_move(msg)
-                if pick:
-                    r, c, lbl = pick
-                    st["mv"] = _norm(lbl)
-                    await self._click(msg, r, c)
-                else:
-                    fb = [(r, c, l) for r, c, l in btns if not _is_skip(l)]
-                    if fb:
-                        r, c, lbl = fb[0]
-                        st["mv"] = _norm(lbl)
-                        await self._click(msg, r, c)
-            finally:
-                st["busy"] = False
-            return
-
-        if not btns and ("the hunt is over" in low or "was defeated" in low or (st["in_battle"] and ("rewards" in low or "you lost" in low or "fled" in low))):
-            is_loss = any(k in low for k in ("defeat", "you lost", "all your", "blacked out")) and "was defeated" not in low
+        # 1. Battle Over checked FIRST (regardless of buttons)
+        if "the hunt is over" in low or "was defeated" in low or "you lost" in low or "you were defeated" in low:
+            is_loss = ("you lost" in low or "you were defeated" in low or "all your" in low) and "was defeated" not in low
             if is_loss:
                 st["losses"] += 1
             else:
@@ -429,6 +426,59 @@ class LegendsFarmer:
             st["mode"] = "Hunting"
             asyncio.create_task(self.save_db())
             self._schedule(random.uniform(2.5, 5.0), self.hunt_loop)
+            return
+
+        # 2. Spawn card -> Fight button
+        fight_btn = next(((r, c, l) for r, c, l in btns if "fight" in _norm(l) and "flee" not in _norm(l)), None)
+        if fight_btn:
+            st["busy"] = st["in_battle"] = True
+            st["mode"] = "In Battle"
+            try:
+                await asyncio.sleep(random.uniform(*CLICK_GAP))
+                await self._click(msg, fight_btn[0], fight_btn[1])
+            finally:
+                st["busy"] = False
+            return
+
+        # 3. Active battle screen (moves or Swap)
+        if btns and ("let the battle decide" in low or "power:" in low or "accuracy:" in low or any(_norm(l) == "flee" for _, _, l in btns)):
+            st["in_battle"] = True
+            st["mode"] = "In Battle"
+            sig = f"{msg.id}:{hashlib.md5(raw.encode()).hexdigest()[:12]}"
+            if sig == st["sig"]:
+                return
+            st["busy"] = True
+            st["sig"] = sig
+            try:
+                await asyncio.sleep(random.uniform(*CLICK_GAP))
+                pick = self._pick_move(msg)
+                if pick:
+                    r, c, lbl = pick
+                    st["mv"] = _norm(lbl)
+                    await self._click(msg, r, c)
+                else:
+                    # Try non-skip buttons or Swap if fainted
+                    fb = [(r, c, l) for r, c, l in btns if not _is_skip(l)]
+                    if not fb:
+                        fb = [(r, c, l) for r, c, l in btns if _norm(l).startswith("swap")]
+                    if fb:
+                        r, c, lbl = fb[0]
+                        st["mv"] = _norm(lbl)
+                        await self._click(msg, r, c)
+            finally:
+                st["busy"] = False
+            return
+
+        # 4. Character swap selection screen
+        if btns and ("choose" in low or "select" in low or "switch" in low) and st["in_battle"]:
+            fb = [(r, c, l) for r, c, l in btns if not _is_skip(l)]
+            if fb:
+                st["busy"] = True
+                try:
+                    await asyncio.sleep(random.uniform(*CLICK_GAP))
+                    await self._click(msg, fb[0][0], fb[0][1])
+                finally:
+                    st["busy"] = False
 
 
 def _get_legends(bot) -> LegendsFarmer:
@@ -466,7 +516,10 @@ def _ui(f: LegendsFarmer) -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton(text="🛑 Stop" if s["running"] else "▶️ Start", callback_data="lgd_stop" if s["running"] else "lgd_start", style="danger" if s["running"] else "success"),
             InlineKeyboardButton(text="🔄 Refresh", callback_data="lgd_stat", style="primary"),
         ],
-        [InlineKeyboardButton(text="🧹 Reset Stats", callback_data="lgd_reset", style="danger")],
+        [
+            InlineKeyboardButton(text="⚡ Hunt Now", callback_data="lgd_hunt", style="primary"),
+            InlineKeyboardButton(text="🧹 Reset Stats", callback_data="lgd_reset", style="danger"),
+        ],
     ])
     return txt, kb
 
@@ -506,6 +559,10 @@ async def legends_cb(query: CallbackQuery):
             return await query.answer(str(e)[:180], show_alert=True)
     elif act == "stop":
         await f.stop()
+    elif act == "hunt":
+        if not f.st["running"]:
+            return await query.answer("▶️ Start /lega first!", show_alert=True)
+        asyncio.create_task(f.hunt_loop(force=True))
     elif act == "reset":
         f.st.update({"wins": 0, "losses": 0, "hunts": 0, "daily": 0, "gold": 0, "exp": 0, "keys": 0, "tickets": 0, "lollipops": 0, "gems": 0, "err": ""})
         await f.save_db()
