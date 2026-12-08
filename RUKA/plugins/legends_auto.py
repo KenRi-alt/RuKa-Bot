@@ -26,13 +26,13 @@ router = Router(name="legends_auto")
 LEGENDS_BOT = os.getenv("LEGENDS_BOT", "@AnimeLegendsBot").strip() or "@AnimeLegendsBot"
 PEER_CFG_KEY = "legends_bot_peer_v2"
 
-HUNT_GAP = (2.8, 5.5)
+HUNT_GAP = (2.8, 5.2)
 CLICK_GAP = (0.7, 1.8)
-REST_GAP = (35, 75)
-REST_EVERY = 90
-HR_LIMIT = 360
+REST_GAP = (18, 35)
+REST_EVERY = 120
+HR_LIMIT = 1500
 DAY_LIMIT = 1500
-STALL_SEC = 35
+STALL_SEC = 30
 BATTLE_STALL_SEC = 18
 
 SKIP_BTNS = {
@@ -40,7 +40,6 @@ SKIP_BTNS = {
     "1x spin", "10x spin", "spin all", "cancel",
 }
 NO_EFF_TAGS = ("no effect", "doesn't affect", "does not affect", "immune")
-LIMIT_TAGS = ("daily limit", "limit reached", "no hunts left", "0 left", "used 1500 / 1500")
 COOLDOWN_TAGS = ("please wait", "cooldown", "slow down", "try again in")
 
 RE_MOVE = re.compile(r"^(?:[^\wA-Za-z]+\s*)?(.+?)\s*\[([A-Za-z,\s/]+)\]\s*$")
@@ -52,6 +51,8 @@ RE_TICKETS = re.compile(r"(?:\+(\d[\d,]*)\s*(?:Raid\s*Tickets?|Tickets?|🎟️|
 RE_LOLLIPOPS = re.compile(r"(?:\+(\d[\d,]*)\s*(?:Lollipops?|🍭)|🍭\s*\+(\d[\d,]*))", re.I)
 RE_GEMS = re.compile(r"(?:\+(\d[\d,]*)\s*(?:Gems?|💎)|💎\s*\+(\d[\d,]*))", re.I)
 RE_USED = re.compile(r"Used\s+(\d+)\s*/\s*1500", re.I)
+RE_LIMIT_HIT = re.compile(r"(?:daily limit|limit reached|no hunts left|\bleft\s*:?\s*0\b|\b0\s*(?:hunts?\s*)?left\b|used\s+1500\s*/\s*1500)", re.I)
+RE_RARE_PET = re.compile(r"rarity\s*:\s*(?:epic|legendary|mythic)", re.I)
 
 
 def _today() -> str:
@@ -68,13 +69,7 @@ def _is_owner(uid: int | None) -> bool:
 
 
 def _coords(msg) -> list[tuple[int, int, str]]:
-    out = []
-    for r, row in enumerate(msg.buttons or []):
-        for c, b in enumerate(row):
-            txt = (b.text or "").strip()
-            if txt:
-                out.append((r, c, txt))
-    return out
+    return [(r, c, txt) for r, row in enumerate(msg.buttons or []) for c, b in enumerate(row) if (txt := (b.text or "").strip())]
 
 
 def _is_skip(lbl: str) -> bool:
@@ -110,7 +105,7 @@ class LegendsFarmer:
             "hunts": 0, "daily": 0, "day_key": _today(), "rest": 0,
             "hr_ts": 0.0, "started_at": 0.0, "last_act": 0.0, "last_hunt_ts": 0.0,
             "wins": 0, "losses": 0, "gold": 0, "exp": 0,
-            "keys": 0, "tickets": 0, "lollipops": 0, "gems": 0,
+            "keys": 0, "tickets": 0, "lollipops": 0, "gems": 0, "pets": 0,
             "sig": "", "mv": "", "bad": set(), "mode": "Idle", "err": "", "last_msg": "",
         }
 
@@ -122,7 +117,7 @@ class LegendsFarmer:
             raw = await get_bot_config("legends_stats")
             if raw:
                 saved = json.loads(raw)
-                for k in ("wins", "losses", "gold", "exp", "keys", "tickets", "lollipops", "gems", "daily", "day_key"):
+                for k in ("wins", "losses", "gold", "exp", "keys", "tickets", "lollipops", "gems", "pets", "daily", "day_key"):
                     if k in saved:
                         self.st[k] = saved[k]
                 if self.st["day_key"] != _today():
@@ -133,10 +128,18 @@ class LegendsFarmer:
 
     async def save_db(self):
         try:
-            data = {k: self.st[k] for k in ("wins", "losses", "gold", "exp", "keys", "tickets", "lollipops", "gems", "daily", "day_key")}
+            data = {k: self.st[k] for k in ("wins", "losses", "gold", "exp", "keys", "tickets", "lollipops", "gems", "pets", "daily", "day_key")}
             await set_bot_config("legends_stats", json.dumps(data))
         except Exception:
             pass
+
+    async def _notify_owner(self, text_html: str, kb: InlineKeyboardMarkup = None):
+        cid = self.owner_chat or next(iter(CONFIG.OWNER_LIST or []), None)
+        if cid:
+            try:
+                await self.bot.send_message(cid, text_html, reply_markup=kb, parse_mode="HTML")
+            except Exception:
+                pass
 
     def _acquire_client(self) -> tuple[TelegramClient, bool]:
         hf = getattr(self.bot, "hexa_farmer", None)
@@ -335,10 +338,8 @@ class LegendsFarmer:
         if not force and now - self.st["last_hunt_ts"] < HUNT_GAP[0]:
             self._schedule(HUNT_GAP[0], self.hunt_loop)
             return
-        if self.st["hunts"] >= HR_LIMIT or self.st["daily"] >= DAY_LIMIT:
-            rem = max(1, int((3600 - (now - self.st["hr_ts"])) // 60)) if self.st["hunts"] >= HR_LIMIT else 60
-            self.st["mode"] = f"Cap Wait ({rem}m)"
-            self._schedule(60.0, self.hunt_loop)
+        if self.st["daily"] >= DAY_LIMIT:
+            await self.stop(mode_label="Daily Limit (1500/1500)")
             return
 
         self.st["last_hunt_ts"] = now
@@ -376,11 +377,16 @@ class LegendsFarmer:
             if self.st["in_battle"] and idle > BATTLE_STALL_SEC:
                 try:
                     msgs = await self.client.get_messages(self.entity, limit=2)
+                    handled = False
                     for m in msgs:
                         if not m.out:
                             self.st["sig"] = ""
                             await self._handle_message(m)
+                            handled = True
                             break
+                    if not handled:
+                        self.st["in_battle"] = False
+                        self._schedule(1.5, self.hunt_loop)
                 except Exception as e:
                     self.st["err"] = str(e)[:120]
             elif not self.st["in_battle"] and idle > STALL_SEC:
@@ -406,8 +412,29 @@ class LegendsFarmer:
             st["daily"] = int(m_used.group(1))
             st["day_key"] = _today()
 
-        if any(k in low for k in LIMIT_TAGS):
+        if RE_LIMIT_HIT.search(raw):
             await self.stop(mode_label="Daily Limit (1500/1500)")
+            return
+
+        # Wild Pet: STOP ONLY for Epic / Legendary / Mythic; skip Common/Uncommon/Rare!
+        if "wild pet" in low:
+            st["in_battle"] = False
+            st["sig"] = st["mv"] = ""
+            if RE_RARE_PET.search(raw):
+                st["pets"] += 1
+                await self.stop(mode_label="Paused (Epic/Legendary Pet!)")
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="▶️ Resume Grinding", callback_data="lgd_start", style="success")]])
+                await self._notify_owner(
+                    f"🐾 <b>EPIC / LEGENDARY WILD PET!</b>\nCatch it in @AnimeLegendsBot, then tap Resume:\n\n<blockquote>{html.escape(raw[:400])}</blockquote>",
+                    kb=kb,
+                )
+                return
+            skip_btn = next(((r, c, l) for r, c, l in btns if _norm(l) in ("run", "flee", "skip", "ignore")), None)
+            if skip_btn:
+                await asyncio.sleep(random.uniform(*CLICK_GAP))
+                await self._click(msg, skip_btn[0], skip_btn[1])
+            st["mode"] = "Hunting (Skipped Pet)"
+            self._schedule(random.uniform(2.5, 4.5), self.hunt_loop)
             return
 
         if any(w in low for w in NO_EFF_TAGS) and st["mv"]:
@@ -415,9 +442,10 @@ class LegendsFarmer:
 
         if any(k in low for k in COOLDOWN_TAGS) and not btns:
             st["in_battle"] = False
-            self._schedule(4.0, self.hunt_loop)
+            self._schedule(3.5, self.hunt_loop)
             return
 
+        # 1. Battle Over
         if "the hunt is over" in low or "was defeated" in low or "you lost" in low or "you were defeated" in low:
             is_loss = ("you lost" in low or "you were defeated" in low or "all your" in low) and "was defeated" not in low
             if is_loss:
@@ -438,6 +466,7 @@ class LegendsFarmer:
             self._schedule(random.uniform(2.5, 5.0), self.hunt_loop)
             return
 
+        # 2. Spawn card -> Fight button
         fight_btn = next(((r, c, l) for r, c, l in btns if "fight" in _norm(l) and "flee" not in _norm(l)), None)
         if fight_btn:
             st["busy"] = st["in_battle"] = True
@@ -449,6 +478,7 @@ class LegendsFarmer:
                 st["busy"] = False
             return
 
+        # 3. Active battle screen
         if btns and ("let the battle decide" in low or "power:" in low or "accuracy:" in low or any(_norm(l) == "flee" for _, _, l in btns)):
             st["in_battle"] = True
             st["mode"] = "In Battle"
@@ -476,6 +506,7 @@ class LegendsFarmer:
                 st["busy"] = False
             return
 
+        # 4. Character swap selection screen
         if btns and ("choose" in low or "select" in low or "switch" in low) and st["in_battle"]:
             fb = [(r, c, l) for r, c, l in btns if not _is_skip(l)]
             if fb:
@@ -485,6 +516,12 @@ class LegendsFarmer:
                     await self._click(msg, fb[0][0], fb[0][1])
                 finally:
                     st["busy"] = False
+            return
+
+        # 5. Any other non-battle message -> keep hunting cleanly
+        if not btns and st["in_battle"]:
+            st["in_battle"] = False
+            self._schedule(3.0, self.hunt_loop)
 
 
 def _get_legends(bot) -> LegendsFarmer:
@@ -507,7 +544,7 @@ def _ui(f: LegendsFarmer) -> tuple[str, InlineKeyboardMarkup]:
     txt = (
         f"⚔️ <b>Anime Legends Auto</b> • <b>{badge}</b>\n\n"
         f"• <b>State:</b> <code>{html.escape(s['mode'])}</code> • <b>Uptime:</b> <code>{up_str}</code>\n"
-        f"• <b>Hunts:</b> <code>{s['hunts']}/{HR_LIMIT} hr</code> • <code>{s['daily']}/{DAY_LIMIT} day</code>\n"
+        f"• <b>Hunts:</b> <code>{s['daily']}/{DAY_LIMIT} day</code> • 🐾 <b>Rare Pets:</b> <code>{s['pets']}</code>\n"
         f"• <b>Record:</b> <code>{s['wins']}W - {s['losses']}L</code> (<i>WR: {wr}</i>) • ⭐ <b>EXP:</b> <code>{s['exp']:,}</code>\n"
         f"• <b>Loot:</b> 🪙 <code>{s['gold']:,}</code> • 💎 <code>{s['gems']:,}</code> • 🗝️ <code>{s['keys']:,}</code> • 🎟️ <code>{s['tickets']:,}</code> • 🍭 <code>{s['lollipops']:,}</code>\n"
         f"• <b>Last Ping:</b> <code>{ago}</code>"
@@ -570,7 +607,7 @@ async def legends_cb(query: CallbackQuery):
             return await query.answer("▶️ Start /lega first!", show_alert=True)
         asyncio.create_task(f.hunt_loop(force=True))
     elif act == "reset":
-        f.st.update({"wins": 0, "losses": 0, "hunts": 0, "daily": 0, "gold": 0, "exp": 0, "keys": 0, "tickets": 0, "lollipops": 0, "gems": 0, "err": ""})
+        f.st.update({"wins": 0, "losses": 0, "hunts": 0, "daily": 0, "gold": 0, "exp": 0, "keys": 0, "tickets": 0, "lollipops": 0, "gems": 0, "pets": 0, "err": ""})
         await f.save_db()
 
     txt, kb = _ui(f)
