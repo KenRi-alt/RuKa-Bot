@@ -52,7 +52,6 @@ class _TinyWindow(OrderedDict):
             self.popitem(last=False)
 
 
-# Only ephemeral 6-30m throttles in RAM; users, chats, stats & telemetry persist to PostgreSQL
 _SEEN_USERS = _TinyWindow(1500)
 _SEEN_CHATS = _TinyWindow(600)
 _CMD_RATE = _TinyWindow(500)
@@ -130,6 +129,7 @@ async def start_web_server() -> web.AppRunner | None:
 
 
 async def keep_alive():
+    """Pings Render HTTP endpoint only—zero DB queries so free Postgres can sleep."""
     url = os.getenv("RENDER_EXTERNAL_URL", "https://ruka-bot-sy8s.onrender.com")
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
         while True:
@@ -137,9 +137,6 @@ async def keep_alive():
             try:
                 async with session.get(url) as resp:
                     LOGGER.info(f"[KEEP-ALIVE] {url} -> {resp.status}")
-                if _CMD_COUNTER > 0:
-                    prev = int(await get_bot_config("total_cmds", "0") or 0)
-                    await set_bot_config("total_cmds", str(prev + _CMD_COUNTER))
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -171,12 +168,12 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
     uid = user.id
     now = time.time()
 
-    # Persist real users & groups directly to PostgreSQL directories (throttled 30m)
-    if is_real_user(user) and now - _SEEN_USERS.get(uid, 0) > 1800:
+    # Sync real users & groups once every 6 hours to avoid waking sleeping DB constantly
+    if is_real_user(user) and now - _SEEN_USERS.get(uid, 0) > 21600:
         _SEEN_USERS[uid] = now
         asyncio.create_task(cache_user(user))
 
-    if chat.type in ("group", "supergroup") and now - _SEEN_CHATS.get(chat.id, 0) > 1800:
+    if chat.type in ("group", "supergroup") and now - _SEEN_CHATS.get(chat.id, 0) > 21600:
         _SEEN_CHATS[chat.id] = now
         asyncio.create_task(cache_chat(chat))
 
@@ -295,10 +292,6 @@ async def main():
             if now - _ERR_DEDUP.get(ehash, 0) < 60:
                 return
             _ERR_DEDUP[ehash] = now
-            try:
-                await set_bot_config("last_error", err[-400:])
-            except Exception:
-                pass
             if CONFIG.LOGS_CHANNEL:
                 try:
                     await bot.send_message(CONFIG.LOGS_CHANNEL, f"🚨 <b>Error Telemetry:</b>\n<pre><code>{html.escape(err)}</code></pre>", parse_mode="HTML")
@@ -372,7 +365,7 @@ async def main():
         except Exception:
             pass
 
-        LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - DB-Backed + Global HTML Active!)")
+        LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - DB-Cached + Sleep-Friendly Active!)")
 
         for cid in {CONFIG.LOGS_CHANNEL, CONFIG.SUPPORT_CHAT_ID}:
             if cid:
@@ -382,7 +375,7 @@ async def main():
                         f"💓 <b>Ruka Sarashina is Online!</b>\n"
                         f"• <b>Bot:</b> <code>@{html.escape(_BOT_USERNAME)}</code>\n"
                         f"• <b>Database:</b> <code>{html.escape(str(db_status))}</code>\n"
-                        f"• <b>Guard &amp; Scoped Menus:</b> <code>Active ⚡</code>",
+                        f"• <b>Cache &amp; Scoped Menus:</b> <code>Active ⚡</code>",
                         parse_mode="HTML",
                     )
                 except Exception:
@@ -409,6 +402,12 @@ async def main():
                     await obj.stop()
                 except Exception:
                     pass
+        if _CMD_COUNTER > 0:
+            try:
+                prev = int(await get_bot_config("total_cmds", "0") or 0)
+                await set_bot_config("total_cmds", str(prev + _CMD_COUNTER))
+            except Exception:
+                pass
         if ka_task:
             ka_task.cancel()
         if web_runner:
