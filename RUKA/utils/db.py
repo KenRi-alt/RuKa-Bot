@@ -4,8 +4,9 @@ import asyncpg
 from RUKA import CONFIG
 
 _POOL = None
+_CACHE: dict[str, tuple[float, object]] = {}
+_CACHE_TTL = 600.0  # 10 min read cache so free-tier Postgres can sleep
 
-# Telegram service/anonymous/channel-forwarder IDs that must NEVER be treated as users
 SYSTEM_FAKE_IDS = {777000, 1087968824, 136817688}
 
 _CHAT_COLS = {
@@ -17,6 +18,25 @@ _CHAT_COLS = {
     "bl_delete", "antichannel", "antiscam", "auto_raid_thresh", "raid_until",
     "disable_del", "log_cats", "welcome_media", "goodbye_text", "goodbye_media",
 }
+
+
+def _cget(key: str):
+    item = _CACHE.get(key)
+    if item and (time.time() - item[0]) < _CACHE_TTL:
+        return True, item[1]
+    return False, None
+
+
+def _cset(key: str, val):
+    if len(_CACHE) > 2500:
+        _CACHE.clear()
+    _CACHE[key] = (time.time(), val)
+    return val
+
+
+def _cdel(*keys: str):
+    for k in keys:
+        _CACHE.pop(k, None)
 
 
 def is_real_user_id(uid: int | None) -> bool:
@@ -170,11 +190,6 @@ async def _init_schema(conn):
             wins INTEGER DEFAULT 0, losses INTEGER DEFAULT 0,
             heir_id BIGINT DEFAULT NULL, ko_until DOUBLE PRECISION DEFAULT 0
         );
-        DO $$ BEGIN
-            IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='user_stats' AND column_name='coins') THEN
-                ALTER TABLE user_stats RENAME COLUMN coins TO gems;
-            END IF;
-        END $$;
         ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS gems INTEGER DEFAULT 100;
         ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS last_daily DOUBLE PRECISION DEFAULT 0;
         ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS last_date DOUBLE PRECISION DEFAULT 0;
@@ -186,7 +201,6 @@ async def _init_schema(conn):
         ALTER TABLE user_stats ADD COLUMN IF NOT EXISTS ko_until DOUBLE PRECISION DEFAULT 0;
         CREATE TABLE IF NOT EXISTS user_inventory (user_id BIGINT, item_key TEXT, qty INTEGER DEFAULT 1, PRIMARY KEY (user_id, item_key));
 
-        -- Purge fake Telegram/anonymous/channel rows from user tables & non-groups from chat_settings
         DELETE FROM user_stats WHERE user_id <= 0 OR user_id IN (777000, 1087968824, 136817688);
         DELETE FROM user_profile WHERE user_id <= 0 OR user_id IN (777000, 1087968824, 136817688);
         DELETE FROM user_inventory WHERE user_id <= 0 OR user_id IN (777000, 1087968824, 136817688);
@@ -203,10 +217,10 @@ async def get_pool():
         _POOL = await asyncpg.create_pool(
             _clean_db_url(CONFIG.DB_URL),
             min_size=1,
-            max_size=10,
+            max_size=8,
             timeout=30,
             command_timeout=30,
-            max_inactive_connection_lifetime=240,
+            max_inactive_connection_lifetime=120,
         )
         async with _POOL.acquire() as conn:
             await _init_schema(conn)
@@ -214,7 +228,6 @@ async def get_pool():
 
 
 async def _run(fn):
-    """Auto-recovers from sleeping free-tier Postgres connection drops."""
     global _POOL
     for attempt in range(2):
         try:
@@ -233,7 +246,7 @@ async def _run(fn):
             raise
 
 
-# --- User & Chat Directories (Stops 'User 8096' & Channel/Group Mixing) ---
+# --- User & Chat Directories ---
 async def cache_user(user):
     if not is_real_user(user):
         return
@@ -253,11 +266,16 @@ async def cache_user(user):
                 uname, user.id, fname, now,
             )
     await _run(_op)
+    _cset(f"uname:{user.id}", fname)
 
 async def get_user_display_name(uid: int) -> str | None:
     if not is_real_user_id(uid):
         return None
-    return await _run(lambda c: c.fetchval("SELECT full_name FROM user_directory WHERE user_id=$1", uid))
+    hit, val = _cget(f"uname:{uid}")
+    if hit:
+        return val
+    v = await _run(lambda c: c.fetchval("SELECT full_name FROM user_directory WHERE user_id=$1", uid))
+    return _cset(f"uname:{uid}", v) if v else None
 
 async def cache_chat(chat, member_count: int = 0):
     if not chat or chat.id >= 0 or getattr(chat, "type", "") not in ("group", "supergroup"):
@@ -278,15 +296,20 @@ async def resolve_username(username: str) -> tuple[int, str] | None:
     return await _run(_op)
 
 
-# --- Bot Config / Staff / Bans ---
+# --- Bot Config / Staff / Bans (Cached) ---
 async def set_bot_config(key: str, value: str | None):
     async def _op(c):
         if value is None: await c.execute("DELETE FROM bot_config WHERE key=$1", key)
         else: await c.execute("INSERT INTO bot_config VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=$2", key, value)
     await _run(_op)
+    _cset(f"cfg:{key}", value)
 
 async def get_bot_config(key: str, default: str = None) -> str | None:
+    hit, val = _cget(f"cfg:{key}")
+    if hit:
+        return val if val is not None else default
     v = await _run(lambda c: c.fetchval("SELECT value FROM bot_config WHERE key=$1", key))
+    _cset(f"cfg:{key}", v)
     return v if v is not None else default
 
 async def set_staff(uid: int, role: str | None):
@@ -294,19 +317,27 @@ async def set_staff(uid: int, role: str | None):
         if role is None: await c.execute("DELETE FROM bot_staff WHERE user_id=$1", uid)
         else: await c.execute("INSERT INTO bot_staff VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET role=$2", uid, role)
     await _run(_op)
+    _cdel("staff")
 
 async def get_all_staff() -> dict[int, str]:
+    hit, val = _cget("staff")
+    if hit: return val
     rows = await _run(lambda c: c.fetch("SELECT user_id, role FROM bot_staff"))
-    return {r["user_id"]: r["role"] for r in rows}
+    return _cset("staff", {r["user_id"]: r["role"] for r in rows})
 
 async def set_gban(uid: int, reason: str | None):
     async def _op(c):
         if reason is None: await c.execute("DELETE FROM global_bans WHERE user_id=$1", uid)
         else: await c.execute("INSERT INTO global_bans VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET reason=$2", uid, reason)
     await _run(_op)
+    _cdel("gbans")
 
 async def is_gbanned(uid: int) -> str | None:
-    return await _run(lambda c: c.fetchval("SELECT reason FROM global_bans WHERE user_id=$1", uid))
+    hit, val = _cget("gbans")
+    if not hit:
+        rows = await _run(lambda c: c.fetch("SELECT user_id, reason FROM global_bans"))
+        val = _cset("gbans", {r["user_id"]: r["reason"] for r in rows})
+    return val.get(uid)
 
 async def get_all_gbans() -> list[dict]:
     return [dict(r) for r in await _run(lambda c: c.fetch("SELECT user_id, reason FROM global_bans"))]
@@ -316,36 +347,46 @@ async def set_botban(uid: int, reason: str | None):
         if reason is None: await c.execute("DELETE FROM bot_bans WHERE user_id=$1", uid)
         else: await c.execute("INSERT INTO bot_bans VALUES ($1,$2) ON CONFLICT (user_id) DO UPDATE SET reason=$2", uid, reason)
     await _run(_op)
+    _cdel("bbans")
 
 async def is_botbanned(uid: int) -> str | None:
-    return await _run(lambda c: c.fetchval("SELECT reason FROM bot_bans WHERE user_id=$1", uid))
+    hit, val = _cget("bbans")
+    if not hit:
+        rows = await _run(lambda c: c.fetch("SELECT user_id, reason FROM bot_bans"))
+        val = _cset("bbans", {r["user_id"]: r["reason"] for r in rows})
+    return val.get(uid)
 
 
-# --- Chat Settings ---
+# --- Chat Settings (Cached) ---
 async def get_chat_settings(chat_id: int) -> dict:
+    hit, val = _cget(f"cset:{chat_id}")
+    if hit: return val
     async def _op(c):
         row = await c.fetchrow("SELECT * FROM chat_settings WHERE chat_id=$1", chat_id)
         if not row and chat_id < 0:
             await c.execute("INSERT INTO chat_settings (chat_id) VALUES ($1) ON CONFLICT DO NOTHING", chat_id)
             row = await c.fetchrow("SELECT * FROM chat_settings WHERE chat_id=$1", chat_id)
         return dict(row) if row else {}
-    return await _run(_op)
+    res = await _run(_op)
+    return _cset(f"cset:{chat_id}", res) if res else {}
 
 async def toggle_setting(chat_id: int, key: str) -> bool:
     if key not in _CHAT_COLS: raise ValueError(f"Invalid setting: {key}")
     val = not bool((await get_chat_settings(chat_id)).get(key))
     await _run(lambda c: c.execute(f"UPDATE chat_settings SET {key}=$1 WHERE chat_id=$2", val, chat_id))
+    _cdel(f"cset:{chat_id}")
     return val
 
 async def set_chat_field(chat_id: int, key: str, val):
     if key not in _CHAT_COLS: raise ValueError(f"Invalid setting: {key}")
     await get_chat_settings(chat_id)
     await _run(lambda c: c.execute(f"UPDATE chat_settings SET {key}=$1 WHERE chat_id=$2", val, chat_id))
+    _cdel(f"cset:{chat_id}")
 
 async def set_chat_num(chat_id: int, key: str, val: int): await set_chat_field(chat_id, key, val)
 
 
-# --- Connections & AFK ---
+# --- Connections & AFK (Cached) ---
 async def set_connection(uid: int, cid: int | None):
     async def _op(c):
         if cid is None: await c.execute("UPDATE user_connections SET last_chat_id=chat_id, chat_id=NULL WHERE user_id=$1", uid)
@@ -361,29 +402,37 @@ async def set_afk(uid: int, since: float | None, reason: str = ""):
         if since is None: await c.execute("DELETE FROM afk_users WHERE user_id=$1", uid)
         else: await c.execute("INSERT INTO afk_users VALUES ($1,$2,$3) ON CONFLICT (user_id) DO UPDATE SET since=$2, reason=$3", uid, since, reason)
     await _run(_op)
+    _cdel("afk_all")
 
 async def get_afk_info(uid: int) -> tuple[float, str] | None:
-    r = await _run(lambda c: c.fetchrow("SELECT since, reason FROM afk_users WHERE user_id=$1", uid))
-    return (r["since"], r["reason"]) if r else None
+    hit, val = _cget("afk_all")
+    if not hit:
+        rows = await _run(lambda c: c.fetch("SELECT user_id, since, reason FROM afk_users"))
+        val = _cset("afk_all", {r["user_id"]: (r["since"], r["reason"]) for r in rows})
+    return val.get(uid)
 
 async def get_afk(uid: int) -> str | None:
     info = await get_afk_info(uid)
     return info[1] if info else None
 
 
-# --- Filters, Locks, Allowlist, Blacklists ---
+# --- Filters, Locks, Allowlist, Blacklists (Cached) ---
 async def add_filter(chat_id: int, kw: str, reply: str, media_type: str = None, file_id: str = None):
     await _run(lambda c: c.execute(
         "INSERT INTO chat_filters VALUES ($1,$2,$3,$4,$5) ON CONFLICT (chat_id,keyword) DO UPDATE SET reply=$3, media_type=$4, file_id=$5",
         chat_id, kw.lower(), reply, media_type, file_id
     ))
+    _cdel(f"filt:{chat_id}")
 
 async def remove_filter(chat_id: int, kw: str):
     await _run(lambda c: c.execute("DELETE FROM chat_filters WHERE chat_id=$1 AND keyword=$2", chat_id, kw.lower()))
+    _cdel(f"filt:{chat_id}")
 
 async def get_filters_full(chat_id: int) -> dict[str, dict]:
+    hit, val = _cget(f"filt:{chat_id}")
+    if hit: return val
     rows = await _run(lambda c: c.fetch("SELECT keyword, reply, media_type, file_id FROM chat_filters WHERE chat_id=$1", chat_id))
-    return {r["keyword"]: {"reply": r["reply"], "media_type": r["media_type"], "file_id": r["file_id"]} for r in rows}
+    return _cset(f"filt:{chat_id}", {r["keyword"]: {"reply": r["reply"], "media_type": r["media_type"], "file_id": r["file_id"]} for r in rows})
 
 async def get_filters(chat_id: int) -> dict[str, str]:
     return {k: v["reply"] for k, v in (await get_filters_full(chat_id)).items()}
@@ -393,28 +442,39 @@ async def set_lock(chat_id: int, lt: str, active: bool):
         if active: await c.execute("INSERT INTO chat_locks VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, lt.lower())
         else: await c.execute("DELETE FROM chat_locks WHERE chat_id=$1 AND lock_type=$2", chat_id, lt.lower())
     await _run(_op)
+    _cdel(f"locks:{chat_id}")
 
 async def get_locks(chat_id: int) -> set[str]:
-    return {r["lock_type"] for r in await _run(lambda c: c.fetch("SELECT lock_type FROM chat_locks WHERE chat_id=$1", chat_id))}
+    hit, val = _cget(f"locks:{chat_id}")
+    if hit: return val
+    rows = await _run(lambda c: c.fetch("SELECT lock_type FROM chat_locks WHERE chat_id=$1", chat_id))
+    return _cset(f"locks:{chat_id}", {r["lock_type"] for r in rows})
 
 async def set_allowlist(chat_id: int, item: str, active: bool):
     async def _op(c):
         if active: await c.execute("INSERT INTO chat_allowlist VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, item.lower())
         else: await c.execute("DELETE FROM chat_allowlist WHERE chat_id=$1 AND item=$2", chat_id, item.lower())
     await _run(_op)
+    _cdel(f"allow:{chat_id}")
 
 async def get_allowlist(chat_id: int) -> set[str]:
-    return {r["item"] for r in await _run(lambda c: c.fetch("SELECT item FROM chat_allowlist WHERE chat_id=$1", chat_id))}
+    hit, val = _cget(f"allow:{chat_id}")
+    if hit: return val
+    rows = await _run(lambda c: c.fetch("SELECT item FROM chat_allowlist WHERE chat_id=$1", chat_id))
+    return _cset(f"allow:{chat_id}", {r["item"] for r in rows})
 
 async def set_blacklist(chat_id: int, word: str, active: bool, reason: str = None):
     async def _op(c):
         if active: await c.execute("INSERT INTO chat_blacklists VALUES ($1,$2,$3) ON CONFLICT (chat_id,word) DO UPDATE SET reason=$3", chat_id, word.lower(), reason)
         else: await c.execute("DELETE FROM chat_blacklists WHERE chat_id=$1 AND word=$2", chat_id, word.lower())
     await _run(_op)
+    _cdel(f"bl:{chat_id}")
 
 async def get_blacklists_full(chat_id: int) -> dict[str, str | None]:
+    hit, val = _cget(f"bl:{chat_id}")
+    if hit: return val
     rows = await _run(lambda c: c.fetch("SELECT word, reason FROM chat_blacklists WHERE chat_id=$1", chat_id))
-    return {r["word"]: r["reason"] for r in rows}
+    return _cset(f"bl:{chat_id}", {r["word"]: r["reason"] for r in rows})
 
 async def get_blacklists(chat_id: int) -> set[str]:
     return set((await get_blacklists_full(chat_id)).keys())
@@ -492,24 +552,34 @@ async def delete_note(chat_id: int, name: str):
 
 async def approve_user(chat_id: int, user_id: int):
     await _run(lambda c: c.execute("INSERT INTO approved_users VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, user_id))
+    _cdel(f"appr:{chat_id}")
 
 async def unapprove_user(chat_id: int, user_id: int):
     await _run(lambda c: c.execute("DELETE FROM approved_users WHERE chat_id=$1 AND user_id=$2", chat_id, user_id))
+    _cdel(f"appr:{chat_id}")
 
 async def is_approved(chat_id: int, user_id: int) -> bool:
-    return bool(await _run(lambda c: c.fetchval("SELECT 1 FROM approved_users WHERE chat_id=$1 AND user_id=$2", chat_id, user_id)))
+    hit, val = _cget(f"appr:{chat_id}")
+    if not hit:
+        val = _cset(f"appr:{chat_id}", set(await get_approved(chat_id)))
+    return user_id in val
 
 async def get_approved(chat_id: int) -> list[int]:
     return [r["user_id"] for r in await _run(lambda c: c.fetch("SELECT user_id FROM approved_users WHERE chat_id=$1", chat_id))]
 
 async def disable_cmd(chat_id: int, cmd: str):
     await _run(lambda c: c.execute("INSERT INTO disabled_cmds VALUES ($1,$2) ON CONFLICT DO NOTHING", chat_id, cmd.lower()))
+    _cdel(f"dis:{chat_id}")
 
 async def enable_cmd(chat_id: int, cmd: str):
     await _run(lambda c: c.execute("DELETE FROM disabled_cmds WHERE chat_id=$1 AND cmd=$2", chat_id, cmd.lower()))
+    _cdel(f"dis:{chat_id}")
 
 async def get_disabled_cmds(chat_id: int) -> list[str]:
-    return [r["cmd"] for r in await _run(lambda c: c.fetch("SELECT cmd FROM disabled_cmds WHERE chat_id=$1 ORDER BY cmd", chat_id))]
+    hit, val = _cget(f"dis:{chat_id}")
+    if hit: return val
+    rows = await _run(lambda c: c.fetch("SELECT cmd FROM disabled_cmds WHERE chat_id=$1 ORDER BY cmd", chat_id))
+    return _cset(f"dis:{chat_id}", [r["cmd"] for r in rows])
 
 async def set_log_channel(chat_id: int, log_id: int):
     await _run(lambda c: c.execute("INSERT INTO log_channels VALUES ($1,$2) ON CONFLICT (chat_id) DO UPDATE SET log_id=$2", chat_id, log_id))
