@@ -5,7 +5,6 @@ import asyncio
 import traceback
 from collections import OrderedDict
 
-import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ParseMode
@@ -117,30 +116,15 @@ async def start_web_server() -> web.AppRunner | None:
 
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.getenv("PORT", "10000"))
+    port = int(os.getenv("PORT", "7860"))
     try:
         await web.TCPSite(runner, "0.0.0.0", port).start()
         LOGGER.info(f"[WEB] Listening on 0.0.0.0:{port}")
         return runner
     except OSError as e:
         await runner.cleanup()
-        LOGGER.warning(f"[WEB] Port {port} already bound ({e}); skipping duplicate listener.")
+        LOGGER.warning(f"[WEB] Port {port} already bound ({e}); skipping.")
         return None
-
-
-async def keep_alive():
-    """Pings Render HTTP endpoint only—zero DB queries so free Postgres can sleep."""
-    url = os.getenv("RENDER_EXTERNAL_URL", "https://ruka-bot-sy8s.onrender.com")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-        while True:
-            await asyncio.sleep(600)
-            try:
-                async with session.get(url) as resp:
-                    LOGGER.info(f"[KEEP-ALIVE] {url} -> {resp.status}")
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                pass
 
 
 async def _is_staff(uid: int) -> bool:
@@ -168,7 +152,6 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
     uid = user.id
     now = time.time()
 
-    # Sync real users & groups once every 6 hours to avoid waking sleeping DB constantly
     if is_real_user(user) and now - _SEEN_USERS.get(uid, 0) > 21600:
         _SEEN_USERS[uid] = now
         asyncio.create_task(cache_user(user))
@@ -269,7 +252,6 @@ async def main():
         LOGGER.warning(f"[DB] Pre-warm skipped: {e}")
 
     bot = Bot(token=CONFIG.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    ka_task = None
 
     try:
         me = await bot.get_me()
@@ -316,24 +298,21 @@ async def main():
             fun_router, extra_router,
         ]
 
-        for mod_name, label in (
-            ("RUKA.plugins.hexa_farmer", "hexa_farmer"),
-            ("RUKA.plugins.legends_auto", "legends_auto"),
-        ):
-            try:
-                mod = __import__(mod_name, fromlist=["router"])
-                routers.append(mod.router)
-                LOGGER.info(f"[PLUGIN] Loaded {label}")
-            except Exception as e:
-                LOGGER.warning(f"[PLUGIN] {label} skipped: {e}")
+        if os.getenv("ALLOW_FARMERS", "1").strip() == "1":
+            for mod_name, label in (
+                ("RUKA.plugins.hexa_farmer", "hexa_farmer"),
+                ("RUKA.plugins.legends_auto", "legends_auto"),
+            ):
+                try:
+                    mod = __import__(mod_name, fromlist=["router"])
+                    routers.append(mod.router)
+                    LOGGER.info(f"[PLUGIN] Loaded {label}")
+                except Exception as e:
+                    LOGGER.warning(f"[PLUGIN] {label} skipped: {e}")
 
-        # ai_router stays last so neuro_chat_watcher never intercepts commands
         routers.append(ai_router)
-
         for r in routers:
             dp.include_router(r)
-
-        ka_task = asyncio.create_task(keep_alive())
 
         try:
             await bot.set_my_commands([
@@ -365,7 +344,7 @@ async def main():
         except Exception:
             pass
 
-        LOGGER.info(f"@{_BOT_USERNAME} Online (aiogram 3 - DB-Cached + Sleep-Friendly Active!)")
+        LOGGER.info(f"@{_BOT_USERNAME} Online (Hugging Face Spaces + DB-Cached Guard Active!)")
 
         for cid in {CONFIG.LOGS_CHANNEL, CONFIG.SUPPORT_CHAT_ID}:
             if cid:
@@ -375,7 +354,7 @@ async def main():
                         f"💓 <b>Ruka Sarashina is Online!</b>\n"
                         f"• <b>Bot:</b> <code>@{html.escape(_BOT_USERNAME)}</code>\n"
                         f"• <b>Database:</b> <code>{html.escape(str(db_status))}</code>\n"
-                        f"• <b>Cache &amp; Scoped Menus:</b> <code>Active ⚡</code>",
+                        f"• <b>Host:</b> <code>HF Spaces ⚡</code>",
                         parse_mode="HTML",
                     )
                 except Exception:
@@ -408,8 +387,6 @@ async def main():
                 await set_bot_config("total_cmds", str(prev + _CMD_COUNTER))
             except Exception:
                 pass
-        if ka_task:
-            ka_task.cancel()
         if web_runner:
             await web_runner.cleanup()
         await bot.session.close()
