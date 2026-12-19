@@ -3,10 +3,11 @@ import html
 import json
 import time
 import uuid
-import aiohttp
+import urllib.parse
 from io import BytesIO
 from datetime import datetime, timedelta, timezone
 
+import aiohttp
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.dispatcher.event.bases import SkipHandler
@@ -64,6 +65,19 @@ SCAM_RE = re.compile(
     re.I,
 )
 
+_BOOL_SETTINGS = {
+    "captcha", "welcome", "goodbye", "clean_welcome", "private_rules",
+    "lock_warns", "antichannel", "antiscam", "cleanservice", "cleancommand",
+    "reports_on", "clear_flood", "bl_delete",
+}
+_INT_SETTINGS = {
+    "warn_limit": (1, 20),
+    "warn_time": (0, 2592000),
+    "flood_limit": (0, 50),
+    "flood_timer": (2, 60),
+}
+_VALID_MODES = {"nothing", "del", "warn", "ban", "mute", "kick", "tban", "tmute"}
+
 
 def _cmd(message: Message) -> str:
     return (message.text or "").split()[0].lstrip("/!").split("@")[0].lower()
@@ -77,21 +91,43 @@ def _get_rank(xp: int) -> str:
     return r
 
 
+def _url_allowed(url: str, allow: set[str]) -> bool:
+    raw = url.strip().lower()
+    if not raw.startswith(("http://", "https://")):
+        raw = "https://" + raw
+    parsed = urllib.parse.urlparse(raw)
+    host = parsed.netloc.split("@")[-1].split(":")[0].removeprefix("www.")
+    path = (parsed.path or "").rstrip("/")
+
+    for a in allow:
+        a = a.strip().lower()
+        if not a:
+            continue
+        if a.startswith("@"):
+            if host in ("t.me", "telegram.me") and path.lstrip("/").split("/")[0] == a[1:]:
+                return True
+        else:
+            ac = a.removeprefix("https://").removeprefix("http://").removeprefix("www.")
+            if "/" in ac:
+                ahost, apath = ac.split("/", 1)
+                if host == ahost and path.lstrip("/").startswith(apath.rstrip("/")):
+                    return True
+            elif host == ac or host.endswith("." + ac):
+                return True
+    return False
+
+
 async def _send_ephemeral(chat_id: int, user_id: int, html_text: str) -> bool:
-    """Bot API 10.2: Sends an in-group message visible ONLY to user_id."""
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
             async with s.post(
                 f"https://api.telegram.org/bot{CONFIG.BOT_TOKEN}/sendMessage",
                 json={
-                    "chat_id": chat_id,
-                    "text": html_text[:4096],
-                    "parse_mode": "HTML",
+                    "chat_id": chat_id, "text": html_text[:4096], "parse_mode": "HTML",
                     "ephemeral_message_parameters": {"receiver_user_id": user_id},
                 },
             ) as r:
-                res = await r.json()
-                return bool(res.get("ok"))
+                return bool((await r.json()).get("ok"))
     except Exception:
         return False
 
@@ -103,28 +139,23 @@ async def _punish(bot, cid: int, uid: int, mode: str) -> bool:
         secs = parse_duration(parts[1]) if len(parts) > 1 else None
         until = (datetime.now(timezone.utc) + timedelta(seconds=secs)) if secs else None
         if act in ("ban", "tban"):
-            await bot.ban_chat_member(cid, uid, until_date=until)
-            return True
+            await bot.ban_chat_member(cid, uid, until_date=until); return True
         if act == "kick":
-            await bot.ban_chat_member(cid, uid)
-            await bot.unban_chat_member(cid, uid)
-            return True
+            await bot.ban_chat_member(cid, uid); await bot.unban_chat_member(cid, uid); return True
         if act in ("mute", "tmute"):
-            await bot.restrict_chat_member(cid, uid, ChatPermissions(can_send_messages=False), until_date=until)
-            return True
+            await bot.restrict_chat_member(cid, uid, ChatPermissions(can_send_messages=False), until_date=until); return True
     except Exception:
         pass
     return False
 
 
 # ==============================================================================
-# 1. /export & /import (Ruka JSON + Miss Rose Export Compatible!)
+# 1. /export & /import (Strict Schema Validation)
 # ==============================================================================
 @router.message(Command("export", "import", prefix="/!"))
 async def export_import_cmds(message: Message):
     ok, cid = await require_admin(message)
-    if not ok:
-        return
+    if not ok: return
     cmd = _cmd(message)
 
     if cmd == "export":
@@ -135,23 +166,11 @@ async def export_import_cmds(message: Message):
             flt_rows = await c.fetch("SELECT keyword, reply, media_type, file_id FROM chat_filters WHERE chat_id=$1", cid)
             bl_rows = await c.fetch("SELECT word, reason FROM chat_blacklists WHERE chat_id=$1", cid)
         payload = {
-            "_format": "ruka_v1",
-            "chat_id": cid,
-            "rules": await get_rules(cid) or "",
-            "locks": sorted(await get_locks(cid)),
-            "allowlist": sorted(await get_allowlist(cid)),
+            "_format": "ruka_v1", "chat_id": cid, "rules": await get_rules(cid) or "",
+            "locks": sorted(await get_locks(cid)), "allowlist": sorted(await get_allowlist(cid)),
             "disabled": await get_disabled_cmds(cid),
-            "notes": [dict(r) for r in note_rows],
-            "filters": [dict(r) for r in flt_rows],
-            "blacklists": [dict(r) for r in bl_rows],
-            "settings": {
-                k: s.get(k) for k in (
-                    "warn_limit", "warn_mode", "warn_time", "flood_limit", "flood_timer",
-                    "flood_mode", "clear_flood", "bl_mode", "bl_delete", "captcha",
-                    "captcha_mode", "welcome", "goodbye", "clean_welcome", "private_rules",
-                    "lock_warns", "antichannel", "antiscam", "cleanservice", "cleancommand", "reports_on",
-                )
-            },
+            "notes": [dict(r) for r in note_rows], "filters": [dict(r) for r in flt_rows], "blacklists": [dict(r) for r in bl_rows],
+            "settings": {k: s.get(k) for k in tuple(_BOOL_SETTINGS) + tuple(_INT_SETTINGS) + ("warn_mode", "flood_mode", "bl_mode", "captcha_mode")},
         }
         raw = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
         return await message.reply_document(
@@ -161,96 +180,76 @@ async def export_import_cmds(message: Message):
         )
 
     doc = message.reply_to_message.document if message.reply_to_message else None
-    if not doc or not (doc.file_name or "").endswith((".json", ".txt")):
-        return await message.reply("📥 Reply to a Ruka <code>.json</code> or Miss Rose export <code>.txt/.json</code> file with <code>/import</code>!", parse_mode="HTML")
+    if not doc or not (doc.file_name or "").endswith((".json", ".txt")) or (doc.file_size or 0) > 5 * 1024 * 1024:
+        return await message.reply("📥 Reply to a Ruka <code>.json</code> or Rose export <code>.txt/.json</code> (≤5 MB) with <code>/import</code>!", parse_mode="HTML")
 
-    msg = await message.reply("⏳ <i>Importing group configuration...</i>", parse_mode="HTML")
+    msg = await message.reply("⏳ <i>Validating &amp; importing configuration...</i>", parse_mode="HTML")
     try:
         f = await message.bot.get_file(doc.file_id)
-        buf = BytesIO()
-        await message.bot.download_file(f.file_path, buf)
+        buf = BytesIO(); await message.bot.download_file(f.file_path, buf)
         raw_data = json.loads(buf.getvalue().decode("utf-8"))
-        data = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
+        if not isinstance(raw_data, dict): raise ValueError("JSON root must be an object")
+        data = raw_data.get("data", raw_data) if isinstance(raw_data.get("data"), dict) else raw_data
         counts = {"rules": 0, "notes": 0, "filters": 0, "locks": 0, "bl": 0, "allow": 0, "dis": 0}
 
-        # Rules
         r_obj = data.get("rules")
         rules_txt = r_obj.get("content") if isinstance(r_obj, dict) else (r_obj if isinstance(r_obj, str) else "")
-        if rules_txt:
-            await set_rules(cid, rules_txt)
-            counts["rules"] = 1
+        if isinstance(rules_txt, str) and rules_txt.strip():
+            await set_rules(cid, rules_txt[:4000]); counts["rules"] = 1
 
-        # Notes (Ruka list or Rose {"notes": [...]})
         n_src = data.get("notes")
         n_list = n_src.get("notes", []) if isinstance(n_src, dict) else (n_src if isinstance(n_src, list) else [])
-        for n in n_list:
-            if not isinstance(n, dict):
-                continue
-            nm = (n.get("note_name") or n.get("name") or "").strip().lstrip("#").lower()
+        for n in n_list[:200]:
+            if not isinstance(n, dict): continue
+            nm = str(n.get("note_name") or n.get("name") or "").strip().lstrip("#").lower()[:64]
             ct = n.get("content") if n.get("content") is not None else (n.get("text") or "")
-            if nm and (ct or n.get("file_id")):
-                await save_note(cid, nm, ct, n.get("media_type"), n.get("file_id"))
-                counts["notes"] += 1
+            if nm and isinstance(ct, str) and (ct or n.get("file_id")):
+                await save_note(cid, nm, ct[:4000], n.get("media_type"), n.get("file_id")); counts["notes"] += 1
 
-        # Filters
         f_src = data.get("filters")
         f_list = f_src.get("filters", []) if isinstance(f_src, dict) else (f_src if isinstance(f_src, list) else [])
-        for fl in f_list:
-            if not isinstance(fl, dict):
-                continue
-            kw = (fl.get("keyword") or fl.get("name") or "").strip().lower()
+        for fl in f_list[:200]:
+            if not isinstance(fl, dict): continue
+            kw = str(fl.get("keyword") or fl.get("name") or "").strip().lower()[:64]
             rep = fl.get("reply") if fl.get("reply") is not None else (fl.get("text") or "")
-            if kw and (rep or fl.get("file_id")):
-                await add_filter(cid, kw, rep, fl.get("media_type"), fl.get("file_id"))
-                counts["filters"] += 1
+            if kw and isinstance(rep, str) and (rep or fl.get("file_id")):
+                await add_filter(cid, kw, rep[:4000], fl.get("media_type"), fl.get("file_id")); counts["filters"] += 1
 
-        # Locks
         l_src = data.get("locks")
         l_items = l_src.get("locks", l_src) if isinstance(l_src, dict) else l_src
-        if isinstance(l_items, dict):
-            l_items = [k for k, v in l_items.items() if v]
-        for lt in (l_items or []):
+        if isinstance(l_items, dict): l_items = [k for k, v in l_items.items() if v]
+        for lt in (l_items if isinstance(l_items, list) else []):
             lt_l = str(lt).lower()
-            if lt_l in LOCK_TYPES:
-                await set_lock(cid, lt_l, True)
-                counts["locks"] += 1
+            if lt_l in LOCK_TYPES: await set_lock(cid, lt_l, True); counts["locks"] += 1
 
-        # Allowlist
-        for al in (data.get("allowlist") or []):
-            await set_allowlist(cid, str(al), True)
-            counts["allow"] += 1
+        for al in (data.get("allowlist") if isinstance(data.get("allowlist"), list) else [])[:100]:
+            if isinstance(al, str) and al.strip(): await set_allowlist(cid, al.strip()[:120], True); counts["allow"] += 1
 
-        # Blocklists (Ruka list or Rose {"filters": [...]})
         b_src = data.get("blacklists")
         b_list = b_src.get("filters", []) if isinstance(b_src, dict) else (b_src if isinstance(b_src, list) else [])
-        for b in b_list:
+        for b in b_list[:200]:
             if isinstance(b, dict):
-                w = (b.get("word") or b.get("name") or "").strip().lower()
-                if w:
-                    await set_blacklist(cid, w, True, b.get("reason"))
-                    counts["bl"] += 1
+                w = str(b.get("word") or b.get("name") or "").strip().lower()[:64]
+                if w: await set_blacklist(cid, w, True, str(b["reason"])[:120] if b.get("reason") else None); counts["bl"] += 1
             elif isinstance(b, str) and b.strip():
-                await set_blacklist(cid, b.strip().lower(), True)
-                counts["bl"] += 1
+                await set_blacklist(cid, b.strip().lower()[:64], True); counts["bl"] += 1
 
-        # Disabled commands
         d_src = data.get("disabled")
         d_list = d_src.get("disabled", []) if isinstance(d_src, dict) else (d_src if isinstance(d_src, list) else [])
-        for dc in d_list:
-            await disable_cmd(cid, str(dc).lstrip("/!").lower())
-            counts["dis"] += 1
+        for dc in (d_list if isinstance(d_list, list) else [])[:100]:
+            if isinstance(dc, str) and dc.strip(): await disable_cmd(cid, dc.strip().lstrip("/!").lower()[:32]); counts["dis"] += 1
 
-        # Settings (Ruka dict or Rose warns)
         if isinstance(data.get("settings"), dict):
             for k, v in data["settings"].items():
-                if v is not None:
-                    try:
-                        await set_chat_field(cid, k, v)
-                    except Exception:
-                        pass
-        elif isinstance(data.get("warns"), dict):
-            if wl := data["warns"].get("warn_limit"):
-                await set_chat_num(cid, "warn_limit", max(1, int(wl)))
+                if k in _BOOL_SETTINGS and isinstance(v, bool):
+                    await set_chat_field(cid, k, v)
+                elif k in _INT_SETTINGS and isinstance(v, int) and not isinstance(v, bool):
+                    lo, hi = _INT_SETTINGS[k]
+                    await set_chat_field(cid, k, max(lo, min(hi, v)))
+                elif k in ("warn_mode", "flood_mode", "bl_mode") and isinstance(v, str) and v.split()[0].lower() in _VALID_MODES:
+                    await set_chat_field(cid, k, v.lower()[:20])
+                elif k == "captcha_mode" and v in ("button", "math"):
+                    await set_chat_field(cid, k, v)
 
         await send_log(message.bot, cid, "settings", f"📥 <b>Imported Config</b> by {mention_html(message.from_user)}")
         await msg.edit_text(
@@ -264,63 +263,43 @@ async def export_import_cmds(message: Message):
 
 
 # ==============================================================================
-# 2. WARNINGS WITH REASONS, EXPIRY & 1-TAP UNDO
+# 2. WARNINGS
 # ==============================================================================
-@router.message(Command(
-    "warn", "dwarn", "swarn", "rmwarn", "unwarn",
-    "resetwarn", "resetwarns", "warns", "warnlimit",
-    "setwarnlimit", "warnmode", "setwarntime", prefix="/!",
-))
+@router.message(Command("warn", "dwarn", "swarn", "rmwarn", "unwarn", "resetwarn", "resetwarns", "warns", "warnlimit", "setwarnlimit", "warnmode", "setwarntime", prefix="/!"))
 async def warn_cmds(message: Message):
     cmd = _cmd(message)
     if cmd == "warns":
         cid, _, _ = await resolve_chat(message)
-        if not cid:
-            return await message.reply("🌸 Use in a group or <code>/connect</code> first!", parse_mode="HTML")
+        if not cid: return await message.reply("🌸 Use in a group or <code>/connect</code> first!", parse_mode="HTML")
         tid, label, _ = await resolve_target(message)
-        if not tid:
-            tid, label = message.from_user.id, html.escape(message.from_user.full_name)
-        s = await get_chat_settings(cid)
-        wtime = s.get("warn_time", 0)
-        logs = await get_warn_logs(cid, tid, wtime)
-        lim = s.get("warn_limit", 3)
-        if not logs:
-            return await message.reply(f"✅ <b>{label}</b> has <code>0/{lim}</code> warnings!", parse_mode="HTML")
+        if not tid: tid, label = message.from_user.id, html.escape(message.from_user.full_name)
+        s = await get_chat_settings(cid); wtime = s.get("warn_time", 0)
+        logs = await get_warn_logs(cid, tid, wtime); lim = s.get("warn_limit", 3)
+        if not logs: return await message.reply(f"✅ <b>{label}</b> has <code>0/{lim}</code> warnings!", parse_mode="HTML")
         rows = [f"<b>{i}.</b> {html.escape(l['reason'])}" for i, l in enumerate(logs, 1)]
         exp = f" • <i>Expires: {fmt_dur(wtime)}</i>" if wtime else ""
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="↩️ Remove Last", callback_data=f"lm_wrm_{cid}_{tid}", style="primary"),
-            InlineKeyboardButton(text="🧹 Reset All", callback_data=f"lm_wrst_{cid}_{tid}", style="danger"),
-        ]])
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="↩️ Remove Last", callback_data=f"lm_wrm_{cid}_{tid}", style="primary"), InlineKeyboardButton(text="🧹 Reset All", callback_data=f"lm_wrst_{cid}_{tid}", style="danger")]])
         return await message.reply(f"⚠️ <b>Warnings for {label}:</b> <code>{len(logs)}/{lim}</code>{exp}\n\n<blockquote expandable>{chr(10).join(rows)}</blockquote>", reply_markup=kb, parse_mode="HTML")
 
     ok, cid = await require_admin(message, right="can_restrict_members")
-    if not ok:
-        return
-
+    if not ok: return
     if cmd in ("warn", "dwarn", "swarn"):
         tid, label, rest = await resolve_target(message)
-        if not tid:
-            return await message.reply(f"⚠️ Reply or pass <code>@username</code> / ID to <code>/{cmd}</code>!", parse_mode="HTML")
-        if await is_user_admin(message.bot, cid, tid):
-            return await message.reply("💢 I can't warn an admin!", parse_mode="HTML")
+        if not tid: return await message.reply(f"⚠️ Reply or pass <code>@username</code> / ID to <code>/{cmd}</code>!", parse_mode="HTML")
+        if await is_user_admin(message.bot, cid, tid): return await message.reply("💢 I can't warn an admin!", parse_mode="HTML")
         if cmd == "dwarn" and message.reply_to_message:
             try: await message.reply_to_message.delete()
             except Exception: pass
         elif cmd == "swarn":
             try: await message.delete()
             except Exception: pass
-        reason = rest.strip() or "Rule violation"
-        s = await get_chat_settings(cid)
-        lim, mode = s.get("warn_limit", 3), s.get("warn_mode", "ban")
+        reason = rest.strip() or "Rule violation"; s = await get_chat_settings(cid); lim, mode = s.get("warn_limit", 3), s.get("warn_mode", "ban")
         await get_warn_logs(cid, tid, s.get("warn_time", 0))
         w = await add_warn_log(cid, tid, message.from_user.id, reason)
         if w >= lim:
-            await clear_user_warns(cid, tid)
-            await _punish(message.bot, cid, tid, mode)
+            await clear_user_warns(cid, tid); await _punish(message.bot, cid, tid, mode)
             await send_log(message.bot, cid, "admin", f"🔨 <b>Warn Limit ({lim}/{lim} → {mode}):</b> {label} (<code>{tid}</code>)\n📝 <i>{html.escape(reason)}</i>")
-            if cmd != "swarn":
-                return await message.reply(f"🔨 <b>{label}</b> hit <code>{lim}/{lim}</code> warnings → <b>{html.escape(mode.upper())}</b>!\n📝 <b>Reason:</b> <i>{html.escape(reason)}</i>", parse_mode="HTML")
+            if cmd != "swarn": return await message.reply(f"🔨 <b>{label}</b> hit <code>{lim}/{lim}</code> warnings → <b>{html.escape(mode.upper())}</b>!\n📝 <i>{html.escape(reason)}</i>", parse_mode="HTML")
             return
         await send_log(message.bot, cid, "admin", f"⚠️ <b>Warn ({w}/{lim}):</b> {label} by {mention_html(message.from_user)}\n📝 <i>{html.escape(reason)}</i>")
         if cmd != "swarn":
@@ -333,38 +312,28 @@ async def warn_cmds(message: Message):
     elif cmd in ("resetwarn", "resetwarns"):
         tid, label, _ = await resolve_target(message)
         if not tid: return await message.reply("Reply or pass <code>@user</code>!", parse_mode="HTML")
-        await clear_user_warns(cid, tid)
-        await message.reply(f"✨ Cleared all warnings for <b>{label}</b>!", parse_mode="HTML")
+        await clear_user_warns(cid, tid); await message.reply(f"✨ Cleared all warnings for <b>{label}</b>!", parse_mode="HTML")
     elif cmd in ("warnlimit", "setwarnlimit"):
         p = message.text.split()
         if len(p) < 2 or not p[1].isdigit(): return await message.reply("Usage: <code>/warnlimit 3</code>", parse_mode="HTML")
-        val = max(1, min(20, int(p[1])))
-        await set_chat_num(cid, "warn_limit", val)
-        await message.reply(f"⚙️ Warn limit set to <b>{val}</b>!", parse_mode="HTML")
+        val = max(1, min(20, int(p[1]))); await set_chat_num(cid, "warn_limit", val); await message.reply(f"⚙️ Warn limit set to <b>{val}</b>!", parse_mode="HTML")
     elif cmd == "warnmode":
-        p = message.text.split(None, 1)
-        m_str = p[1].strip().lower() if len(p) > 1 else ""
+        p = message.text.split(None, 1); m_str = p[1].strip().lower() if len(p) > 1 else ""
         if not m_str or m_str.split()[0] not in ("ban", "mute", "kick", "tban", "tmute"):
             return await message.reply("Usage: <code>/warnmode ban | mute | kick | tban 1h | tmute 30m</code>", parse_mode="HTML")
-        await set_chat_field(cid, "warn_mode", m_str)
-        await message.reply(f"⚙️ Warn mode: <b>{html.escape(m_str)}</b>!", parse_mode="HTML")
+        await set_chat_field(cid, "warn_mode", m_str); await message.reply(f"⚙️ Warn mode: <b>{html.escape(m_str)}</b>!", parse_mode="HTML")
     elif cmd == "setwarntime":
         p = message.text.split()
         if len(p) < 2: return await message.reply("Usage: <code>/setwarntime 12h</code> or <code>off</code>", parse_mode="HTML")
         sec = 0 if p[1].lower() in ("off", "0") else parse_duration(p[1])
         if sec is None: return await message.reply("💢 Invalid duration!", parse_mode="HTML")
-        await set_chat_num(cid, "warn_time", sec)
-        await message.reply(f"⏳ Warn expiry: <b>{fmt_dur(sec) if sec else 'Never'}</b>!", parse_mode="HTML")
+        await set_chat_num(cid, "warn_time", sec); await message.reply(f"⏳ Warn expiry: <b>{fmt_dur(sec) if sec else 'Never'}</b>!", parse_mode="HTML")
 
 
 # ==============================================================================
-# 3. ANTI-FLOOD & BLOCKLISTS
+# 3. FLOOD & BLOCKLISTS
 # ==============================================================================
-@router.message(Command(
-    "setflood", "antiflood", "setfloodtimer", "floodmode", "clearflood", "flood",
-    "addblocklist", "blacklist", "rmblocklist", "unblacklist", "blocklist", "blacklists",
-    "blocklistmode", "blocklistdelete", prefix="/!",
-))
+@router.message(Command("setflood", "antiflood", "setfloodtimer", "floodmode", "clearflood", "flood", "addblocklist", "blacklist", "rmblocklist", "unblacklist", "blocklist", "blacklists", "blocklistmode", "blocklistdelete", prefix="/!"))
 async def flood_bl_cmds(message: Message):
     cmd = _cmd(message)
     if cmd in ("flood", "blocklist", "blacklists"):
@@ -383,26 +352,22 @@ async def flood_bl_cmds(message: Message):
     p = message.text.split(None, 1)
     if cmd in ("setflood", "antiflood"):
         arg = p[1].strip().lower() if len(p) > 1 else "0"
-        val = 0 if arg in ("off", "no", "0") else (int(arg) if arg.isdigit() else 0)
-        await set_chat_num(cid, "flood_limit", val)
-        return await message.reply(f"🌊 Anti-Flood: <b>{val} msgs</b>" if val > 0 else "🌊 Anti-Flood disabled.", parse_mode="HTML")
+        val = 0 if arg in ("off", "no", "0") else (min(50, int(arg)) if arg.isdigit() else 0)
+        await set_chat_num(cid, "flood_limit", val); return await message.reply(f"🌊 Anti-Flood: <b>{val} msgs</b>" if val > 0 else "🌊 Anti-Flood disabled.", parse_mode="HTML")
     if cmd == "setfloodtimer":
         toks = message.text.split()
         if len(toks) >= 3 and toks[1].isdigit() and toks[2].rstrip("s").isdigit():
-            cnt, sec = max(2, int(toks[1])), max(2, min(60, int(toks[2].rstrip("s"))))
+            cnt, sec = max(2, min(50, int(toks[1]))), max(2, min(60, int(toks[2].rstrip("s"))))
             await set_chat_num(cid, "flood_limit", cnt); await set_chat_num(cid, "flood_timer", sec)
             return await message.reply(f"🌊 Anti-Flood: <b>{cnt} msgs / {sec}s</b>!", parse_mode="HTML")
         return await message.reply("Usage: <code>/setfloodtimer 5 4s</code>", parse_mode="HTML")
     if cmd == "clearflood":
         off = len(p) > 1 and p[1].lower() in ("off", "no")
-        await set_chat_field(cid, "clear_flood", not off)
-        return await message.reply(f"🧹 Clear flood spam: <b>{'OFF' if off else 'ON'}</b>", parse_mode="HTML")
+        await set_chat_field(cid, "clear_flood", not off); return await message.reply(f"🧹 Clear flood spam: <b>{'OFF' if off else 'ON'}</b>", parse_mode="HTML")
     if cmd == "floodmode" and len(p) > 1 and p[1].strip().lower().split()[0] in ("ban", "mute", "kick", "tban", "tmute"):
-        await set_chat_field(cid, "flood_mode", p[1].strip().lower())
-        return await message.reply(f"🌊 Flood mode: <b>{html.escape(p[1].strip().lower())}</b>!", parse_mode="HTML")
+        await set_chat_field(cid, "flood_mode", p[1].strip().lower()); return await message.reply(f"🌊 Flood mode: <b>{html.escape(p[1].strip().lower())}</b>!", parse_mode="HTML")
     if cmd in ("addblocklist", "blacklist") and len(p) > 1:
-        raw = p[1].strip()
-        m = re.match(r'^"([^"]+)"(?:\s+(.*))?$', raw)
+        raw = p[1].strip(); m = re.match(r'^"([^"]+)"(?:\s+(.*))?$', raw)
         if m:
             await set_blacklist(cid, m.group(1), True, (m.group(2) or "").strip() or None)
             return await message.reply(f"🚫 Blocklisted <code>{html.escape(m.group(1).lower())}</code>!", parse_mode="HTML")
@@ -413,17 +378,15 @@ async def flood_bl_cmds(message: Message):
         w = p[1].strip().strip('"').lower(); await set_blacklist(cid, w, False)
         return await message.reply(f"✅ Removed <code>{html.escape(w)}</code>!", parse_mode="HTML")
     if cmd == "blocklistmode" and len(p) > 1 and p[1].strip().lower().split()[0] in ("nothing", "del", "warn", "ban", "mute", "kick", "tban", "tmute"):
-        await set_chat_field(cid, "bl_mode", p[1].strip().lower())
-        return await message.reply(f"🚫 Blocklist mode: <b>{html.escape(p[1].strip().lower())}</b>!", parse_mode="HTML")
+        await set_chat_field(cid, "bl_mode", p[1].strip().lower()); return await message.reply(f"🚫 Blocklist mode: <b>{html.escape(p[1].strip().lower())}</b>!", parse_mode="HTML")
     if cmd == "blocklistdelete":
         off = len(p) > 1 and p[1].lower() in ("off", "no")
-        await set_chat_field(cid, "bl_delete", not off)
-        return await message.reply(f"🧹 Delete blocklisted msgs: <b>{'OFF' if off else 'ON'}</b>", parse_mode="HTML")
+        await set_chat_field(cid, "bl_delete", not off); return await message.reply(f"🧹 Delete blocklisted msgs: <b>{'OFF' if off else 'ON'}</b>", parse_mode="HTML")
     await message.reply(f"💢 Check arguments for <code>/{cmd}</code>!", parse_mode="HTML")
 
 
 # ==============================================================================
-# 4. LOCKS + ALLOWLIST + NIGHTMODE + 2026 MEMBER TAG
+# 4. LOCKS, ALLOWLIST, NIGHTMODE, SETTAG
 # ==============================================================================
 @router.message(Command("lock", "unlock", "locks", "locktypes", "nightmode", "lockwarns", "allowlist", "rmallowlist", "allowlists", prefix="/!"))
 async def lock_cmds(message: Message):
@@ -450,11 +413,10 @@ async def lock_cmds(message: Message):
         return await message.reply("🌙 <b>Night Mode ON!</b>" if on else "☀️ <b>Night Mode OFF!</b>", parse_mode="HTML")
     if cmd == "lockwarns":
         off = len(message.text.split()) > 1 and message.text.split()[1].lower() in ("off", "no")
-        await set_chat_field(cid, "lock_warns", not off)
-        return await message.reply(f"⚠️ Lock Warnings: <b>{'OFF' if off else 'ON'}</b>", parse_mode="HTML")
+        await set_chat_field(cid, "lock_warns", not off); return await message.reply(f"⚠️ Lock Warnings: <b>{'OFF' if off else 'ON'}</b>", parse_mode="HTML")
     if cmd in ("allowlist", "rmallowlist"):
         p = message.text.split()[1:]
-        if not p: return await message.reply(f"Usage: <code>/{cmd} youtube.com</code>", parse_mode="HTML")
+        if not p: return await message.reply(f"Usage: <code>/{cmd} youtube.com</code> or <code>@Channel</code>", parse_mode="HTML")
         for item in p: await set_allowlist(cid, item.strip(), cmd == "allowlist")
         return await message.reply(f"{'✅ Allowlisted' if cmd == 'allowlist' else '🗑️ Removed'}: <code>{html.escape(' '.join(p))}</code>", parse_mode="HTML")
 
@@ -473,13 +435,12 @@ async def member_tag_cmd(message: Message):
     ok, cid = await require_admin(message, right="can_manage_chat")
     if not ok: return
     tid, label, rest = await resolve_target(message)
-    if not tid: return await message.reply("🏷️ Reply or pass <code>@username</code> to set a member tag!", parse_mode="HTML")
+    if not tid: return await message.reply("🏷️ Reply or pass <code>@username</code> to set a tag!", parse_mode="HTML")
     tag = "" if _cmd(message) == "rmtag" else rest.strip()[:16]
     if _cmd(message) == "settag" and not tag: return await message.reply("🏷️ Usage: <code>/settag [@user] &lt;tag&gt;</code>", parse_mode="HTML")
     try:
         fn = getattr(message.bot, "set_chat_member_tag", None)
-        if fn:
-            await fn(chat_id=cid, user_id=tid, tag=tag)
+        if fn: await fn(chat_id=cid, user_id=tid, tag=tag)
         else:
             async with aiohttp.ClientSession() as s:
                 async with s.post(f"https://api.telegram.org/bot{CONFIG.BOT_TOKEN}/setChatMemberTag", json={"chat_id": cid, "user_id": tid, "tag": tag}, timeout=10) as r:
@@ -495,8 +456,7 @@ async def member_tag_cmd(message: Message):
 # ==============================================================================
 @router.message(Command("approve", "unapprove", "approval", "approved", "unapproveall", prefix="/!"))
 async def approval_cmds(message: Message):
-    cmd = _cmd(message)
-    cid, _, _ = await resolve_chat(message)
+    cmd = _cmd(message); cid, _, _ = await resolve_chat(message)
     if not cid: return await message.reply("🌸 Use in a group or <code>/connect</code> first!", parse_mode="HTML")
     if cmd == "approval":
         tid, label, _ = await resolve_target(message)
@@ -510,16 +470,15 @@ async def approval_cmds(message: Message):
     if cmd == "unapproveall":
         pool = await get_pool()
         async with pool.acquire() as c: await c.execute("DELETE FROM approved_users WHERE chat_id=$1", cid)
+        from RUKA.utils.db import _cdel; _cdel(f"appr:{cid}")
         return await message.reply("🧹 Unapproved all users.", parse_mode="HTML")
     tid, label, _ = await resolve_target(message)
     if not tid: return await message.reply(f"Reply or pass <code>@user</code> for <code>/{cmd}</code>!", parse_mode="HTML")
     if cmd == "approve":
-        await approve_user(cid, tid)
-        await send_log(message.bot, cid, "admin", f"✅ <b>Approved:</b> {label} by {mention_html(message.from_user)}")
+        await approve_user(cid, tid); await send_log(message.bot, cid, "admin", f"✅ <b>Approved:</b> {label} by {mention_html(message.from_user)}")
         await message.reply(f"✅ Approved <b>{label}</b>!", parse_mode="HTML")
     else:
-        await unapprove_user(cid, tid)
-        await message.reply(f"❌ Unapproved <b>{label}</b>.", parse_mode="HTML")
+        await unapprove_user(cid, tid); await message.reply(f"❌ Unapproved <b>{label}</b>.", parse_mode="HTML")
 
 
 @router.message(Command("report", "reports", prefix="/!"), F.chat.type.in_({"group", "supergroup"}))
@@ -529,17 +488,13 @@ async def report_cmds(message: Message):
         ok, cid = await require_admin(message, allow_connect=False)
         if not ok: return
         off = len(message.text.split()) > 1 and message.text.split()[1].lower() in ("off", "no")
-        await set_chat_field(cid, "reports_on", not off)
-        return await message.reply("🔕 Reports <b>OFF</b>." if off else "🔔 Reports <b>ON</b>.", parse_mode="HTML")
+        await set_chat_field(cid, "reports_on", not off); return await message.reply("🔕 Reports <b>OFF</b>." if off else "🔔 Reports <b>ON</b>.", parse_mode="HTML")
     cid = message.chat.id
     if not (await get_chat_settings(cid)).get("reports_on", True): return
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        return await message.reply("🚨 Reply to a rule-breaker's message with <code>/report</code> or <code>@admin</code>!", parse_mode="HTML")
-    if await is_user_admin(message.bot, cid, message.from_user.id):
-        return await message.reply("🛡️ You're an admin—punish them directly!", parse_mode="HTML")
+    if not message.reply_to_message or not message.reply_to_message.from_user: return await message.reply("🚨 Reply to a rule-breaker with <code>/report</code> or <code>@admin</code>!", parse_mode="HTML")
+    if await is_user_admin(message.bot, cid, message.from_user.id): return await message.reply("🛡️ You're an admin—punish them directly!", parse_mode="HTML")
     t = message.reply_to_message.from_user
-    if await is_user_admin(message.bot, cid, t.id):
-        return await message.reply("🛡️ You can't report an admin!", parse_mode="HTML")
+    if await is_user_admin(message.bot, cid, t.id): return await message.reply("🛡️ You can't report an admin!", parse_mode="HTML")
     adms = await message.bot.get_chat_administrators(cid)
     pings = "".join(f'<a href="tg://user?id={m.user.id}">\u200b</a>' for m in adms if not m.user.is_bot)
     btn = InlineKeyboardMarkup(inline_keyboard=[
@@ -553,15 +508,11 @@ async def report_cmds(message: Message):
     await send_log(message.bot, cid, "reports", f"🚨 <b>Report:</b> {mention_html(t)} reported by {mention_html(message.from_user)}")
 
 
-@router.message(Command(
-    "setlog", "unsetlog", "logchannel", "newfed", "delfed", "joinfed", "leavefed",
-    "fedinfo", "myfeds", "fpromote", "fdemote", "fedadmins", "fban", "sfban", "dfban", "funban", "fbanlist", prefix="/!",
-))
+@router.message(Command("setlog", "unsetlog", "logchannel", "newfed", "delfed", "joinfed", "leavefed", "fedinfo", "myfeds", "fpromote", "fdemote", "fedadmins", "fban", "sfban", "dfban", "funban", "fbanlist", prefix="/!"))
 async def log_fed_cmds(message: Message):
-    cmd, uid = _cmd(message), message.from_user.id
-    p = message.text.split(None, 1)
+    cmd, uid = _cmd(message), message.from_user.id; p = message.text.split(None, 1)
     if cmd == "newfed":
-        if len(p) < 2: return await message.reply("Usage: <code>/newfed &lt;Fed Name&gt;</code>", parse_mode="HTML")
+        if len(p) < 2: return await message.reply("Usage: <code>/newfed &lt;Name&gt;</code>", parse_mode="HTML")
         fid = str(uuid.uuid4())[:8]; await create_fed(fid, p[1].strip()[:64], uid)
         return await message.reply(f"🌐 <b>Federation Created!</b>\n• Name: <b>{html.escape(p[1].strip())}</b>\n• Fed ID: <code>{fid}</code>", parse_mode="HTML")
     if cmd == "myfeds":
@@ -569,20 +520,19 @@ async def log_fed_cmds(message: Message):
         async with pool.acquire() as c:
             owned = await c.fetch("SELECT fed_id, fed_name FROM federations WHERE owner_id=$1", uid)
             admd = await c.fetch("SELECT f.fed_id, f.fed_name FROM federations f JOIN fed_admins a ON f.fed_id=a.fed_id WHERE a.user_id=$1", uid)
-        if not owned and not admd: return await message.reply("🌐 You don't own or admin any federations yet.", parse_mode="HTML")
+        if not owned and not admd: return await message.reply("🌐 No federations yet.", parse_mode="HTML")
         lines = ["🌐 <b>Your Federations:</b>\n"] + [f"👑 <b>{html.escape(r['fed_name'])}</b> — <code>{r['fed_id']}</code>" for r in owned] + [f"⭐ <b>{html.escape(r['fed_name'])}</b> — <code>{r['fed_id']}</code>" for r in admd]
         return await message.reply("\n".join(lines), parse_mode="HTML")
     if cmd == "delfed":
-        if len(p) < 2: return await message.reply("Usage: <code>/delfed &lt;fed_id&gt;</code>", parse_mode="HTML")
+        if len(p) < 2: return await message.reply("Usage: <code>/delfed &lt;id&gt;</code>", parse_mode="HTML")
         fed = await get_fed(p[1].strip())
-        if not fed or fed["owner_id"] != uid: return await message.reply("💢 Only Fed Owner can delete!", parse_mode="HTML")
+        if not fed or fed["owner_id"] != uid: return await message.reply("💢 Fed Owner only!", parse_mode="HTML")
         await delete_fed(fed["fed_id"]); return await message.reply(f"🗑️ Federation <code>{fed['fed_id']}</code> deleted.", parse_mode="HTML")
 
     cid, _, _ = await resolve_chat(message)
     if cmd == "logchannel":
         if not cid: return await message.reply("🌸 Connect or run in a group!", parse_mode="HTML")
-        lid = await get_log_channel(cid)
-        return await message.reply(f"📜 Log Channel: <code>{lid}</code>" if lid else "No log channel set.", parse_mode="HTML")
+        lid = await get_log_channel(cid); return await message.reply(f"📜 Log Channel: <code>{lid}</code>" if lid else "No log channel set.", parse_mode="HTML")
     if cmd in ("setlog", "unsetlog", "joinfed", "leavefed"):
         ok, cid = await require_admin(message)
         if not ok: return
@@ -608,13 +558,11 @@ async def log_fed_cmds(message: Message):
         async with pool.acquire() as c: bans = await c.fetchval("SELECT COUNT(*) FROM fed_bans WHERE fed_id=$1", fid)
         return await message.reply(f"🌐 <b>{html.escape(fed['fed_name'])}</b> (<code>{fid}</code>)\n• Owner: <code>{fed['owner_id']}</code> • Admins: <code>{len(adms) + 1}</code> • Chats: <code>{len(chats)}</code> • FBans: <code>{bans}</code>", parse_mode="HTML")
     if cmd == "fedadmins":
-        adms = await get_fed_admins(fid)
-        return await message.reply("🌐 <b>Fed Admins:</b>\n👑 <code>" + str(fed["owner_id"]) + "</code>\n" + "\n".join(f"⭐ <code>{a}</code>" for a in adms), parse_mode="HTML")
+        return await message.reply("🌐 <b>Fed Admins:</b>\n👑 <code>" + str(fed["owner_id"]) + "</code>\n" + "\n".join(f"⭐ <code>{a}</code>" for a in await get_fed_admins(fid)), parse_mode="HTML")
     if cmd == "fbanlist":
         pool = await get_pool()
         async with pool.acquire() as c: rows = await c.fetch("SELECT user_id, reason FROM fed_bans WHERE fed_id=$1 LIMIT 30", fid)
-        if not rows: return await message.reply("🌸 No FedBans.", parse_mode="HTML")
-        return await message.reply("🌐 <b>FedBans:</b>\n<blockquote expandable>" + "\n".join(f"• <code>{r['user_id']}</code> — <i>{html.escape(r['reason'])}</i>" for r in rows) + "</blockquote>", parse_mode="HTML")
+        return await message.reply("🌐 <b>FedBans:</b>\n<blockquote expandable>" + "\n".join(f"• <code>{r['user_id']}</code> — <i>{html.escape(r['reason'])}</i>" for r in rows) + "</blockquote>", parse_mode="HTML") if rows else await message.reply("🌸 No FedBans.", parse_mode="HTML")
     if cmd in ("fpromote", "fdemote"):
         if fed["owner_id"] != uid: return await message.reply("💢 Fed Owner only!", parse_mode="HTML")
         tid, label, _ = await resolve_target(message)
@@ -635,26 +583,18 @@ async def log_fed_cmds(message: Message):
     elif cmd == "sfban":
         try: await message.delete()
         except Exception: pass
-    rsn = rest.strip() or "Fed Banned"
-    await fban_user(fid, tid, rsn)
-    cnt = 0
+    rsn = rest.strip() or "Fed Banned"; await fban_user(fid, tid, rsn); cnt = 0
     for fc in await get_fed_chats(fid):
         try: await message.bot.ban_chat_member(fc, tid); cnt += 1
         except Exception: pass
     await send_log(message.bot, cid, "feds", f"🌐 <b>FBan:</b> {label} (<code>{tid}</code>) in {cnt} chats\n📝 <i>{html.escape(rsn)}</i>")
-    if cmd != "sfban":
-        await message.reply(f"🌐 <b>Fed-Banned {label}</b> across <code>{cnt}</code> group(s)!\n📝 <i>{html.escape(rsn)}</i>", parse_mode="HTML")
+    if cmd != "sfban": await message.reply(f"🌐 <b>Fed-Banned {label}</b> across <code>{cnt}</code> group(s)!\n📝 <i>{html.escape(rsn)}</i>", parse_mode="HTML")
 
 
 # ==============================================================================
-# 6. RULES (2026 Ephemeral!), NOTES, CONNECT, INFO, ID, PING, AFK
+# 6. RULES, NOTES, CONNECT, INFO, ID, PING, AFK
 # ==============================================================================
-@router.message(Command(
-    "setrules", "rules", "resetrules", "privaterules",
-    "save", "get", "notes", "clear", "clearall",
-    "connect", "disconnect", "reconnect", "connection",
-    "privacy", "info", "mybio", "profile", "id", "ping", "afk", "kickme", "groupstats", prefix="/!",
-))
+@router.message(Command("setrules", "rules", "resetrules", "privaterules", "save", "get", "notes", "clear", "clearall", "connect", "disconnect", "reconnect", "connection", "privacy", "info", "mybio", "profile", "id", "ping", "afk", "kickme", "groupstats", prefix="/!"))
 async def util_cmds(message: Message):
     cmd, uid = _cmd(message), message.from_user.id
     if cmd == "privacy":
@@ -678,8 +618,7 @@ async def util_cmds(message: Message):
         return await m.edit_text(f"💓 <b>Pong!</b> API: <code>{api_ms}ms</code> • DB: <code>{db_ms}</code>", parse_mode="HTML")
     if cmd == "afk":
         rsn = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else "Busy!"
-        await set_afk(uid, time.time(), rsn)
-        return await message.reply(f"💤 <b>{html.escape(message.from_user.full_name)}</b> is AFK: <i>{html.escape(rsn)}</i>", parse_mode="HTML")
+        await set_afk(uid, time.time(), rsn); return await message.reply(f"💤 <b>{html.escape(message.from_user.full_name)}</b> is AFK: <i>{html.escape(rsn)}</i>", parse_mode="HTML")
     if cmd == "kickme" and message.chat.type in ("group", "supergroup"):
         try: await message.bot.ban_chat_member(message.chat.id, uid); await message.bot.unban_chat_member(message.chat.id, uid); return await message.reply("👋 Bye!", parse_mode="HTML")
         except Exception: return await message.reply("💢 I can't kick you!", parse_mode="HTML")
@@ -687,20 +626,14 @@ async def util_cmds(message: Message):
     if cmd in ("info", "mybio", "profile"):
         tid, _, _ = await resolve_target(message)
         if tid:
-            t_name = await get_user_display_name(tid) or str(tid)
-            t_user = None
-            try:
-                ch = await message.bot.get_chat(tid)
-                t_name, t_user = ch.full_name or t_name, ch.username
+            t_name = await get_user_display_name(tid) or str(tid); t_user = None
+            try: ch = await message.bot.get_chat(tid); t_name, t_user = ch.full_name or t_name, ch.username
             except Exception: pass
         else:
             tid, t_name, t_user = uid, message.from_user.full_name, message.from_user.username
         await message.bot.send_chat_action(message.chat.id, "upload_photo")
         s, prof, pid, fam, inv = await get_user_stats(tid), await get_profile(tid), await get_partner(tid), await get_family(tid), await get_inventory(tid)
         sp_name = (await get_user_display_name(pid) or str(pid)) if pid else "Single"
-        if pid and sp_name == str(pid):
-            try: sp_name = (await message.bot.get_chat(pid)).first_name or str(pid)
-            except Exception: pass
         pfp = None
         try:
             ph = await message.bot.get_user_profile_photos(tid, limit=1)
@@ -709,7 +642,10 @@ async def util_cmds(message: Message):
         except Exception: pass
         img = generate_4k_profile(t_name, tid, rank=_get_rank(s["xp"]), xp=s["xp"], gems=s["gems"], rep=s["rep"], wins=s["wins"], losses=s["losses"], gender=prof["gender"], spouse=sp_name, pfp_bytes=pfp)
         gear = ", ".join(k.replace("_", " ").title() for k in inv) or "None"
-        return await message.reply_photo(BufferedInputFile(img.getvalue(), filename="info.jpg"), caption=f"👤 <b>{html.escape(t_name)}</b>" + (f" (@{html.escape(t_user)})" if t_user else "") + f"\n📝 <b>Bio:</b> <i>{html.escape(prof['bio'])}</i>\n🏡 <b>Family:</b> <code>{len(fam)}</code> • 🎒 <b>Gear:</b> <code>{html.escape(gear)}</code>", parse_mode="HTML")
+        res = await message.reply_photo(BufferedInputFile(img.getvalue(), filename="info.jpg"), caption=f"👤 <b>{html.escape(t_name)}</b>" + (f" (@{html.escape(t_user)})" if t_user else "") + f"\n📝 <b>Bio:</b> <i>{html.escape(prof['bio'])}</i>\n🏡 <b>Family:</b> <code>{len(fam)}</code> • 🎒 <b>Gear:</b> <code>{html.escape(gear)}</code>", parse_mode="HTML")
+        img.close()
+        if pfp: pfp.close()
+        return res
 
     if cmd in ("connect", "disconnect", "reconnect", "connection"):
         c = await get_connection(uid)
@@ -736,12 +672,10 @@ async def util_cmds(message: Message):
         if not r: return await message.reply("📜 No rules set yet!", parse_mode="HTML")
         s = await get_chat_settings(cid)
         if s.get("private_rules") and message.chat.type != "private":
-            # 2026 Bot API 10.2: try ephemeral in-group rules first, fallback to PM button
-            if await _send_ephemeral(message.chat.id, uid, f"📜 <b>{html.escape(title)} — Rules (Private View):</b>\n\n<blockquote>{html.escape(r)}</blockquote>"):
-                return
+            if await _send_ephemeral(message.chat.id, uid, f"📜 <b>{html.escape(title)} — Rules (Private View):</b>\n\n<blockquote>{html.escape(r)}</blockquote>"): return
             me = await message.bot.get_me()
             kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📜 Read Rules in PM", url=f"https://t.me/{me.username}?start=rules_{cid}", style="primary")]])
-            return await message.reply("📜 Tap below to view the group rules privately!", reply_markup=kb, parse_mode="HTML")
+            return await message.reply("📜 Tap below to view rules privately!", reply_markup=kb, parse_mode="HTML")
         return await message.reply(f"📜 <b>{html.escape(title)} — Rules:</b>\n\n<blockquote>{html.escape(r)}</blockquote>", parse_mode="HTML")
     if cmd == "notes":
         ns = await get_notes(cid)
@@ -769,14 +703,13 @@ async def util_cmds(message: Message):
     if cmd == "save":
         p = message.text.split(None, 2)
         mtype, fid, rtxt = extract_media(message.reply_to_message) if message.reply_to_message else (None, None, "")
-        name = p[1].lstrip("#").lower() if len(p) >= 2 else ""
-        content = p[2] if len(p) >= 3 else rtxt
-        if not name or (not content and not fid): return await message.reply("📝 Usage: <code>/save rules Be nice!</code> (or reply to media)", parse_mode="HTML")
+        name = p[1].lstrip("#").lower() if len(p) >= 2 else ""; content = p[2] if len(p) >= 3 else rtxt
+        if not name or (not content and not fid): return await message.reply("📝 Usage: <code>/save rules Be nice!</code>", parse_mode="HTML")
         await save_note(cid, name, content or "", mtype, fid); return await message.reply(f"📝 Saved <code>#{html.escape(name)}</code>!", parse_mode="HTML")
 
 
 # ==============================================================================
-# 7. CALLBACKS & SECURITY WATCHER
+# 7. CALLBACKS & SECURITY WATCHER (Bounded FLOOD_TRACKER + Hostname Allowlist)
 # ==============================================================================
 @router.callback_query(F.data.startswith("lm_"))
 async def locks_misc_cb(query: CallbackQuery):
@@ -819,9 +752,7 @@ def _extract_urls(message: Message, txt: str) -> list[str]:
 
 @router.message(F.chat.type.in_({"group", "supergroup"}), ~F.text.startswith(("/", "!")))
 async def security_watcher(message: Message):
-    cid = message.chat.id
-    txt = message.text or message.caption or ""
-    s = await get_chat_settings(cid)
+    cid = message.chat.id; txt = message.text or message.caption or ""; s = await get_chat_settings(cid)
 
     if message.sender_chat and message.sender_chat.id != cid and not message.is_automatic_forward:
         if s.get("antichannel") or "anonchannel" in await get_locks(cid):
@@ -829,8 +760,7 @@ async def security_watcher(message: Message):
             except Exception: pass
             return
 
-    if not is_real_user(message.from_user):
-        raise SkipHandler()
+    if not is_real_user(message.from_user): raise SkipHandler()
     uid = message.from_user.id
 
     if txt.startswith("#") and len(txt.split()[0]) > 1:
@@ -856,8 +786,7 @@ async def security_watcher(message: Message):
                 await send_media_template(message.bot, cid, ftxt, fdata["media_type"], fdata["file_id"], markup=kb, reply_to=message.message_id)
                 break
 
-    if await is_user_admin(message.bot, cid, uid) or await is_approved(cid, uid):
-        raise SkipHandler()
+    if await is_user_admin(message.bot, cid, uid) or await is_approved(cid, uid): raise SkipHandler()
 
     if txt and s.get("antiscam") and SCAM_RE.search(txt):
         try: await message.delete(); await _punish(message.bot, cid, uid, "mute"); await message.answer(f"🛡️ <b>Scam blocked</b> from {mention_html(message.from_user)}!", parse_mode="HTML")
@@ -867,10 +796,13 @@ async def security_watcher(message: Message):
     fl = s.get("flood_limit", 0)
     if fl > 0:
         now = time.time(); win = max(2, int(s.get("flood_timer", 5)))
+        if len(FLOOD_TRACKER) > 500:
+            for k in [k for k, v in FLOOD_TRACKER.items() if not v or now - v[-1][0] > 60]:
+                FLOOD_TRACKER.pop(k, None)
         ts = [(t, mid) for t, mid in FLOOD_TRACKER.get((cid, uid), []) if now - t < win] + [(now, message.message_id)]
         FLOOD_TRACKER[(cid, uid)] = ts
         if len(ts) > fl:
-            FLOOD_TRACKER[(cid, uid)] = []
+            FLOOD_TRACKER.pop((cid, uid), None)
             if s.get("clear_flood", True):
                 try: await message.bot.delete_messages(cid, [mid for _, mid in ts[-10:]])
                 except Exception: pass
@@ -902,22 +834,19 @@ async def security_watcher(message: Message):
     urls = _extract_urls(message, txt)
     if urls and ("links" in locks or "url" in locks):
         allow = await get_allowlist(cid)
-        if allow and all(any(a in u.lower() for a in allow) for u in urls): urls = []
+        if allow and all(_url_allowed(u, allow) for u in urls): urls = []
 
     fwd_orig = message.forward_origin; fwd_type = getattr(fwd_orig, "type", "") if fwd_orig else ""
     hit_lock = (
-        "all" in locks
-        or (("stickers" in locks or "sticker" in locks) and message.sticker)
+        "all" in locks or (("stickers" in locks or "sticker" in locks) and message.sticker)
         or ("gif" in locks and message.animation) or ("photo" in locks and message.photo)
         or ("video" in locks and message.video) or ("videonote" in locks and message.video_note)
         or ("audio" in locks and message.audio) or ("voice" in locks and message.voice)
         or ("document" in locks and message.document) or ("poll" in locks and message.poll)
         or ("button" in locks and message.reply_markup) or ("game" in locks and message.game)
         or ("contact" in locks and message.contact) or ("location" in locks and message.location)
-        or ("story" in locks and getattr(message, "story", None))
-        or ("checklist" in locks and getattr(message, "checklist", None))
-        or ("paidmedia" in locks and getattr(message, "paid_media", None))
-        or ("giveaway" in locks and getattr(message, "giveaway", None))
+        or ("story" in locks and getattr(message, "story", None)) or ("checklist" in locks and getattr(message, "checklist", None))
+        or ("paidmedia" in locks and getattr(message, "paid_media", None)) or ("giveaway" in locks and getattr(message, "giveaway", None))
         or ("forwards" in locks and (message.forward_date or fwd_orig))
         or ("forwardchannel" in locks and fwd_type == "channel") or ("forwarduser" in locks and fwd_type == "user")
         or ("media" in locks and (message.photo or message.video or message.animation or message.document))
