@@ -1,7 +1,10 @@
 import os
+from io import StringIO
 from dotenv import load_dotenv
 
 load_dotenv()
+if _env_blob := os.environ.get("ENV_FILE"):
+    load_dotenv(stream=StringIO(_env_blob), override=False)
 
 
 def _to_int(val: str | None) -> int | None:
@@ -32,15 +35,16 @@ class CONFIG_CLASS:
     API_HASH = os.environ.get("API_HASH")
 
     OWNER_LIST = _to_list(os.environ.get("OWNER_LIST"), cast_int=True)
-    DEV_LIST = _to_list(os.environ.get("DEVLIST"), cast_int=True)
-    SUDO_LIST = _to_list(os.environ.get("SUDOLIST"), cast_int=True)
-    SUPPORT_LIST = _to_list(os.environ.get("SUPPORTLIST"), cast_int=True)
-    WHITE_LIST = _to_list(os.environ.get("WHITELIST"), cast_int=True)
+    DEV_LIST = _to_list(os.environ.get("DEVLIST") or os.environ.get("DEV_LIST"), cast_int=True)
+    SUDO_LIST = _to_list(os.environ.get("SUDOLIST") or os.environ.get("SUDO_LIST"), cast_int=True)
+    SUPPORT_LIST = _to_list(os.environ.get("SUPPORTLIST") or os.environ.get("SUPPORT_LIST"), cast_int=True)
+    WHITE_LIST = _to_list(os.environ.get("WHITELIST") or os.environ.get("WHITE_LIST"), cast_int=True)
 
     SUPPORT_CHAT_ID = _to_int(os.environ.get("SUPPORT_CHAT_ID"))
     LOGS_CHANNEL = _to_int(os.environ.get("LOGS_CHANNEL"))
     GBAN_LOGS = _to_int(os.environ.get("GBAN_LOGS"))
     UPDATES_CHANNEL = os.environ.get("UPDATES_CHANNEL")
+    PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
 
     DB_URL = os.environ.get("DB_URL") or os.environ.get("DB_URl")
 
