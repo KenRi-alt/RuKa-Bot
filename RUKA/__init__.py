@@ -9,15 +9,16 @@ import time
 import logging
 from logging.handlers import RotatingFileHandler
 
+LOG_FILE = "/tmp/ruka_logs.txt"
 try:
-    os.remove("logs.txt")
+    os.remove(LOG_FILE)
 except OSError:
     pass
 
 FORMAT = "[RUKA] %(message)s"
 logging.basicConfig(
     handlers=[
-        RotatingFileHandler("logs.txt", maxBytes=2 * 1024 * 1024, backupCount=1, encoding="utf-8"),
+        RotatingFileHandler(LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=1, encoding="utf-8"),
         logging.StreamHandler(),
     ],
     level=logging.INFO,
