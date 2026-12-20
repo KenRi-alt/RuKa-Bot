@@ -10,11 +10,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Push to Hugging Face Space
+      - name: Push clean snapshot to Hugging Face Space
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          git push --force https://Keny20:${HF_TOKEN}@huggingface.co/spaces/Keny20/Ruka main
+          git config user.name "Keny20"
+          git config user.email "keny@users.noreply.github.com"
+          git checkout --orphan hf_clean
+          find . -not -path './.git/*' -type f \( -name "*.ttf" -o -name "*.otf" -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" -o -name "*.ico" \) -delete
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          git add -A
+          git commit -m "Sync Ruka to Hugging Face"
+          git push --force https://Keny20:${HF_TOKEN}@huggingface.co/spaces/Keny20/Ruka hf_clean:main
