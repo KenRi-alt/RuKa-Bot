@@ -1,10 +1,61 @@
 import re
 import html
+import urllib.parse
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 
 BTN_RE = re.compile(r"\[([^\[\]]+?)\]\(buttonurl://(https?://[^\s\)]+?)(:same)?\)", re.I)
 
 
+# ==============================================================================
+# FANCY AESTHETIC TEXT UI ENGINE
+# ==============================================================================
+def header(title: str, icon: str = "🌸") -> str:
+    """Renders: ❰ TITLE ICON ❱"""
+    return f"❰ <b>{html.escape(title.upper())}</b> {icon} ❱\n"
+
+
+def field(label: str, value: object, icon: str = "◉") -> str:
+    """Renders: ◉ Label: Value"""
+    val_str = html.escape(str(value)) if not str(value).startswith(("<", "&lt;")) else str(value)
+    return f"{icon} <b>{html.escape(label)}:</b> {val_str}"
+
+
+def section(title: str, items: list[tuple[str, object]], icon: str = "⦿") -> str:
+    """
+    Renders structured block:
+    ┏━⦿ TITLE:
+    ┣ Key: Val
+    ┗━━━━━━━━━━━━⦿
+    """
+    lines = [f"┏━{icon} <b>{html.escape(title.upper())}:</b>"]
+    for i, (k, v) in enumerate(items):
+        is_last = (i == len(items) - 1)
+        prefix = "┗ " if is_last else "┣ "
+        val_str = html.escape(str(v)) if not str(v).startswith(("<", "&lt;")) else str(v)
+        lines.append(f"{prefix}<i>{html.escape(k)}:</i> {val_str}")
+    if not items:
+        lines.append(f"┗━━━━━━━━━━━━{icon}")
+    else:
+        lines.append(f"┗━━━━━━━━━━━━{icon}")
+    return "\n".join(lines)
+
+
+def progress_bar(val: int, mx: int, length: int = 10) -> str:
+    """Renders aesthetic hollow/solid RPG bar: [▰▰▰▱▱▱▱▱▱▱]"""
+    if mx <= 0:
+        return "▱" * length
+    ratio = max(0.0, min(1.0, val / mx))
+    filled = round(ratio * length)
+    return "[" + "▰" * filled + "▱" * (length - filled) + "]"
+
+
+def badge(text: str) -> str:
+    return f"⟦ <code>{html.escape(text)}</code> ⟧"
+
+
+# ==============================================================================
+# BUTTONS, TEMPLATES & MENTIONS
+# ==============================================================================
 def btn(text: str, cb: str = None, url: str = None, style: str = "primary") -> InlineKeyboardButton:
     if url:
         return InlineKeyboardButton(text=text, url=url, style=style)
@@ -12,7 +63,8 @@ def btn(text: str, cb: str = None, url: str = None, style: str = "primary") -> I
 
 
 def mention_html(user) -> str:
-    return f'<a href="tg://user?id={user.id}">{html.escape(user.first_name or "User")}</a>'
+    name = getattr(user, "first_name", None) or getattr(user, "full_name", None) or "User"
+    return f'<a href="tg://user?id={user.id}">{html.escape(name)}</a>'
 
 
 def fmt_dur(seconds: int | float) -> str:
@@ -56,11 +108,11 @@ def format_template(raw: str, user=None, chat_title: str = "Group", count: int =
     safe = html.escape(txt)
     if user:
         rep = {
-            "{first}": html.escape(user.first_name or "User"),
-            "{last}": html.escape(user.last_name or ""),
-            "{fullname}": html.escape(user.full_name or "User"),
-            "{name}": html.escape(user.first_name or "User"),
-            "{username}": f"@{html.escape(user.username)}" if user.username else mention_html(user),
+            "{first}": html.escape(getattr(user, "first_name", "User") or "User"),
+            "{last}": html.escape(getattr(user, "last_name", "") or ""),
+            "{fullname}": html.escape(getattr(user, "full_name", "User") or "User"),
+            "{name}": html.escape(getattr(user, "first_name", "User") or "User"),
+            "{username}": f"@{html.escape(user.username)}" if getattr(user, "username", None) else mention_html(user),
             "{mention}": mention_html(user),
             "{id}": f"<code>{user.id}</code>",
         }
@@ -73,7 +125,6 @@ def format_template(raw: str, user=None, chat_title: str = "Group", count: int =
 
 
 def extract_media(msg: Message) -> tuple[str | None, str | None, str]:
-    """Extracts (media_type, file_id, text_or_caption) from a message."""
     if msg.photo: return "photo", msg.photo[-1].file_id, (msg.caption or "")
     if msg.animation: return "animation", msg.animation.file_id, (msg.caption or "")
     if msg.video: return "video", msg.video.file_id, (msg.caption or "")
