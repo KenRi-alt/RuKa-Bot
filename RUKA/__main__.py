@@ -264,7 +264,6 @@ async def main():
 
     db_status = "✅ Connected"
     try:
-        # Prevent indefinite hang if PostgreSQL is sleeping, paused, or unreachable
         await asyncio.wait_for(get_pool(), timeout=8.0)
         try:
             await set_bot_config("last_boot_ts", str(int(time.time())))
@@ -302,10 +301,6 @@ async def main():
             if now - _ERR_DEDUP.get(ehash, 0) < 60:
                 return
             _ERR_DEDUP[ehash] = now
-            try:
-                await set_bot_config("last_error", err[-400:])
-            except Exception:
-                pass
             if CONFIG.LOGS_CHANNEL:
                 try:
                     await bot.send_message(CONFIG.LOGS_CHANNEL, f"🚨 <b>Error Telemetry:</b>\n<pre><code>{html.escape(err)}</code></pre>", parse_mode="HTML")
@@ -342,7 +337,7 @@ async def main():
                 except Exception as e:
                     LOGGER.warning(f"[PLUGIN] {label} skipped: {e}")
 
-        # Keep ai_router last so general text/captions don't block other commands
+        # Keep ai_router last
         routers.append(ai_router)
 
         for r in routers:
