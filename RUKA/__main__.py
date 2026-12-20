@@ -2,6 +2,7 @@ import os
 import html
 import time
 import asyncio
+import threading
 import traceback
 from collections import OrderedDict
 
@@ -362,9 +363,15 @@ async def main():
 
         await bot.delete_webhook(drop_pending_updates=True)
         allowed = dp.resolve_used_update_types()
+        is_main = threading.current_thread() is threading.main_thread()
         while True:
             try:
-                await dp.start_polling(bot, polling_timeout=30, allowed_updates=allowed)
+                await dp.start_polling(
+                    bot,
+                    polling_timeout=30,
+                    allowed_updates=allowed,
+                    handle_signals=is_main,
+                )
             except asyncio.CancelledError:
                 break
             except Exception as e:
