@@ -101,13 +101,13 @@ async def start_cmd(message: Message):
             InlineKeyboardButton(text="📚 Open Help in PM", url=f"https://t.me/{me.username}?start=help", style="primary"),
             InlineKeyboardButton(text="💬 Support", url=SUPPORT_URL, style="success"),
         ]])
-        txt = (
-            f"{header('GROUP GUARDIAN ACTIVE', '🛡️')}\n"
-            f"Kon'nichiwa, {mention_html(user)}! 🌸\n\n"
-            f"I am actively monitoring <b>{html.escape(message.chat.title or 'this group')}</b>.\n"
-            f"Tap below to review the full command dossier privately."
+        return await message.reply(
+            f"💓 <b>Kon'nichiwa, {html.escape(user.first_name)}!</b>\n\n"
+            f"I'm <b>Ruka Sarashina</b>, actively protecting <b>{html.escape(message.chat.title or 'this group')}</b>! 🌸\n"
+            f"Tap below to view my full command guide in private.",
+            reply_markup=btns,
+            parse_mode="HTML",
         )
-        return await message.reply(txt, reply_markup=btns, parse_mode="HTML")
 
     args = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else ""
 
@@ -119,7 +119,7 @@ async def start_cmd(message: Message):
         if cid_s.lstrip("-").isdigit():
             rules = await get_rules(int(cid_s))
             return await message.reply(
-                f"{header('GROUP RULES', '📜')}\n\n<blockquote>{html.escape(rules)}</blockquote>" if rules else "📜 No rules configured yet.",
+                f"📜 <b>Group Rules</b>\n\n<blockquote>{html.escape(rules)}</blockquote>" if rules else "📜 No rules have been set for that group yet.",
                 parse_mode="HTML",
             )
 
@@ -140,17 +140,17 @@ async def start_cmd(message: Message):
         if verified:
             await set_bot_config(f"anilist_{user.id}", verified["name"])
             kb = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="🔗 Open AniList", url=verified["siteUrl"], style="primary")
+                InlineKeyboardButton(text="🔗 AniList Profile", url=verified["siteUrl"], style="primary")
             ]])
             return await message.reply(
-                f"{header('ANILIST SYNCED', '💓')}\n\n"
-                f"Account verified for {mention_html(user)}!\n"
-                f"Linked Username: <code>{html.escape(verified['name'])}</code>\n\n"
-                f"Access your cards with <code>/myanilist</code>, <code>/watching</code>, or <code>/nextep</code>.",
+                f"💓 <b>AniList Connected Automatically!</b>\n\n"
+                f"Welcome back, <b>{html.escape(user.first_name)}</b>! Your account is now synced to "
+                f"<code>{html.escape(verified['name'])}</code> 🌸\n\n"
+                f"Try <code>/myanilist</code>, <code>/watching</code>, <code>/nextep</code>, or <code>/compare</code>!",
                 reply_markup=kb,
                 parse_mode="HTML",
             )
-        return await message.reply("💢 Verification failed—link manually with <code>/setanilist &lt;username&gt;</code>.", parse_mode="HTML")
+        return await message.reply("💢 Couldn't verify that AniList link—try <code>/setanilist &lt;username&gt;</code>.", parse_mode="HTML")
 
     photo = PHOTO_CACHE.get("ruka_main", RUKA_PIC)
     sent = await message.reply_photo(
@@ -165,39 +165,41 @@ async def start_cmd(message: Message):
 
 @router.message(Command("help", prefix="/!"))
 async def help_cmd(message: Message):
-    txt = (
-        f"{header('COMMAND DOSSIER', '📚')}\n"
-        f"Command prefix: <code>/</code> or <code>!</code>\n"
-        f"Manage connected groups in PM anytime via <code>/connect</code>.\n\n"
-        f"Select a command sector below:"
+    await message.reply(
+        "📚 <b>Ruka's Complete Command Guide</b>\n\n"
+        "Every command works with both <code>/</code> and <code>!</code> prefixes (for example: <code>/ban</code> or <code>!ban</code>).\n"
+        "Admins can also manage any group privately from DM using <code>/connect</code>!\n\n"
+        "Select a category below for full explanations and examples:",
+        reply_markup=get_help_buttons(),
+        parse_mode="HTML",
     )
-    await message.reply(txt, reply_markup=get_help_buttons(), parse_mode="HTML")
 
 
 @router.message(Command("dev", prefix="/!"))
 async def dev_help_cmd(message: Message):
     if not message.from_user or not await _is_staff(message.from_user.id):
-        return await message.reply("💢 Staff clearance required.", parse_mode="HTML")
-    txt = (
-        f"{header('STAFF COMMAND CENTER', '👑')}\n\n"
-        f"┏━⦿ <b>ACCESS TIERS:</b>\n"
-        f"┣ 👑 <b>Owner:</b> God-Mode (<code>/sql</code>, <code>/eval</code>, <code>/sh</code>, Economy airdrops, Backups, Maintenance)\n"
-        f"┣ 🛠️ <b>Dev:</b> Telemetry (<code>/ownerpanel</code>, <code>/graph</code>, <code>/logs</code>, <code>/netcheck</code>, <code>/chats</code>)\n"
-        f"┣ ⚡ <b>Sudo:</b> Global Moderation (<code>/whois</code>, <code>/gban</code>, <code>/botban</code>, <code>/toprich</code>)\n"
-        f"┗━━━━━━━━━━━━⦿\n\n"
-        f"┏━⦿ <b>SYSTEM CONTROLS:</b>\n"
-        f"┣ <code>/ownerpanel</code> — Interactive telemetry console\n"
-        f"┣ <code>/graph [eco]</code> — Telemetry &amp; Economy visualizer\n"
-        f"┣ <code>/logs [n]</code> • <code>/errors [n]</code> • <code>/netcheck</code>\n"
-        f"┣ <code>/whois &lt;target&gt;</code> • <code>/chats [page]</code> • <code>/clearcache</code>\n"
-        f"┣ <code>/broadcast [-pin]</code> • <code>/announce</code> • <code>/send &lt;cid&gt;</code>\n"
-        f"┣ <code>/addgems</code> • <code>/rmgems</code> • <code>/addxp</code> • <code>/giveitem</code>\n"
-        f"┣ <code>/backup [gz]</code> • <code>/restore</code> • <code>/dbinfo</code> • <code>/vacuum</code>\n"
-        f"┣ <code>/gban</code> • <code>/ungban</code> • <code>/botban</code> • <code>/botunban</code>\n"
-        f"┣ <code>/sql</code> • <code>/eval</code> • <code>/sh</code> • <code>/restart</code>\n"
-        f"┗━━━━━━━━━━━━⦿"
+        return await message.reply("💢 You are not allowed to use this command.", parse_mode="HTML")
+    await message.reply(
+        "👑 <b>Staff Hierarchy &amp; Command Center</b>\n\n"
+        "<b>1. Role Tiers:</b>\n"
+        "• <b>👑 Owner:</b> Full God-Mode—<code>/sql</code>, <code>/eval</code>, <code>/sh</code>, Economy grants/airdrops, Staff promotion, Broadcasts, Maintenance, ForceSub, DB Backups/Restore, and Restart.\n"
+        "• <b>🛠️ Dev:</b> Telemetry &amp; Group Audits—<code>/ownerpanel</code>, <code>/graph</code>, <code>/logs</code>, <code>/errors</code>, <code>/netcheck</code>, <code>/chats</code>, <code>/sysinfo</code>, <code>/pipcheck</code>, and menu syncing.\n"
+        "• <b>⚡ Sudo:</b> Global Moderation &amp; Inspection—<code>/whois</code>, <code>/gban</code>, <code>/ungban</code>, <code>/botban</code>, <code>/botunban</code>, <code>/stats</code>, and <code>/toprich</code>.\n\n"
+        "<b>2. Staff &amp; Database Commands:</b>\n"
+        "• <code>/ownerpanel</code> — Interactive bot dashboard\n"
+        "• <code>/graph [eco]</code> — Telemetry &amp; Economy visualizer\n"
+        "• <code>/logs [n]</code> • <code>/errors [n]</code> • <code>/netcheck</code> • <code>/plugins</code> • <code>/cfg</code>\n"
+        "• <code>/whois &lt;target&gt;</code> • <code>/chats [page]</code> • <code>/chatinfo [id]</code>\n"
+        "• <code>/clearcache</code>\n"
+        "• <code>/broadcast [-pin] &lt;users|groups|all&gt;</code> • <code>/announce &lt;text&gt;</code> • <code>/send &lt;cid&gt;</code>\n"
+        "• <code>/forcesub &lt;@ch|off&gt;</code> • <code>/maintenance &lt;on|off&gt; [reason]</code>\n"
+        "• <code>/addgems</code> • <code>/rmgems</code> • <code>/addxp</code> • <code>/giveitem</code> • <code>/takeitem</code> • <code>/giveallgems</code> • <code>/giveallxp</code>\n"
+        "• <code>/addsudo</code> • <code>/rmsudo</code> • <code>/adddev</code> • <code>/rmdev</code> • <code>/sudolist</code>\n"
+        "• <code>/gban</code> • <code>/ungban</code> • <code>/gbanlist</code> • <code>/botban</code> • <code>/botunban</code> • <code>/resetuser</code>\n"
+        "• <code>/backup [gz|table]</code> • <code>/autobackup &lt;daily|12h|off&gt;</code> • <code>/restore</code> • <code>/dbinfo</code> • <code>/dbwake</code> • <code>/vacuum</code> • <code>/dbkeepalive</code>\n"
+        "• <code>/sql</code> • <code>/eval</code> • <code>/sh</code> • <code>/wipechat</code> • <code>/restart</code>",
+        parse_mode="HTML",
     )
-    await message.reply(txt, parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith(("help_", "about_ruka", "start_back", "rules_btn")))
@@ -211,18 +213,14 @@ async def help_callbacks(query: CallbackQuery):
     if data == "about_ruka":
         me = await query.bot.get_me()
         about_txt = (
-            f"{header('ABOUT RUKA', '💓')}\n"
-            f"<i>“A real girlfriend never lets her group down!”</i> 🌸\n\n"
-            f"{section('SYSTEM DOSSIER', [\n"
-            f"    ('Identity', 'Ruka Sarashina'),\n"
-            f"    ('Architecture', 'Python + Aiogram 3 + AsyncPG'),\n"
-            f"    ('Creator', 'Keny (@Nocis_creed)'),\n"
-            f"    ('Co-Creator', 'Raven (@dont_try_to_copy_mee)'),\n"
-            f"    ('Updates', '@RukaSarashinaUpdates'),\n"
-            f"    ('Support', '@sup_ruka_bot'),\n"
-            f"], icon='🌸')}\n\n"
-            f"Built for modern Telegram communities requiring uncompromising defense, "
-            f"deep progression systems, and expressive anime aesthetics."
+            f"💓 <b>About {html.escape(me.first_name)}</b>\n\n"
+            f"<i>“A real guardian never lets her group down!”</i> 🌸\n\n"
+            f"I'm <b>Ruka Sarashina</b>—crafted to keep your Telegram communities safe, vibrant, and unforgettable. "
+            f"From smart raid shields and effortless group defense to tactical anime duels, raid bosses, family trees, "
+            f"AniList syncing, visual scanning, and sharp AI chats—I handle everything with style!\n\n"
+            f"• <b>Creator:</b> <a href='https://t.me/Nocis_creed'>Keny</a>\n"
+            f"• <b>Co-Creator:</b> <a href='https://t.me/dont_try_to_copy_mee'>Raven</a>\n"
+            f"• <b>Updates:</b> <a href='{UPDATES_URL}'>Ruka Updates</a> • <b>Support:</b> <a href='{SUPPORT_URL}'>Support Chat</a>"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [
@@ -255,293 +253,237 @@ async def help_callbacks(query: CallbackQuery):
 
     if data == "rules_btn":
         rules = await get_rules(query.message.chat.id)
-        await query.answer(rules[:195] if rules else "📜 Be respectful, avoid spam, and follow admin directives!", show_alert=True)
+        await query.answer(rules[:195] if rules else "📜 Be respectful, avoid spam, and listen to the group admins!", show_alert=True)
         return
 
     if data == "help_close":
-        try: await query.message.delete()
-        except Exception: pass
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
         return await query.answer()
 
     if data == "help_main_open":
-        txt = (
-            f"{header('COMMAND DOSSIER', '📚')}\n"
-            f"Select a command sector below to inspect syntax and operations:"
+        await query.message.reply(
+            "📚 <b>Ruka's Complete Command Guide</b>\n\n"
+            "Every command works with both <code>/</code> and <code>!</code> prefixes.\n"
+            "Select a category below for detailed explanations:",
+            reply_markup=get_help_buttons(),
+            parse_mode="HTML",
         )
-        await query.message.reply(txt, reply_markup=get_help_buttons(), parse_mode="HTML")
         return await query.answer()
 
     if data == "help_main":
-        txt = (
-            f"{header('COMMAND DOSSIER', '📚')}\n"
-            f"Select a command sector below:"
-        )
         try:
-            await query.message.edit_text(txt, reply_markup=get_help_buttons(), parse_mode="HTML")
+            await query.message.edit_text(
+                "📚 <b>Ruka's Complete Command Guide</b>\n\n"
+                "All commands work with both <code>/</code> and <code>!</code> prefixes.\n"
+                "Select a category below for full explanations:",
+                reply_markup=get_help_buttons(),
+                parse_mode="HTML",
+            )
         except TelegramBadRequest:
             pass
         return await query.answer()
 
     pages = {
         "help_admin": (
-            f"{header('MODERATION SECTOR', '🔴')}\n"
-            f"<i>Admins only • Compatible with /connect in PM</i>\n\n"
-            f"┏━⦿ <b>CORE CONTROLS:</b>\n"
-            f"┣ <code>/adminpanel</code> — Graphical admin console\n"
-            f"┣ <code>/lockdown [on|off]</code> — Mute/unmute entire chat\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>ENFORCEMENT:</b>\n"
-            f"┣ <code>/ban &lt;target&gt; [reason]</code> — Permanent ban\n"
-            f"┣ <code>/tban &lt;target&gt; &lt;time&gt; [reason]</code> — Temp ban (e.g. <code>2h</code>)\n"
-            f"┣ <code>/unban &lt;target&gt;</code> — Remove ban\n"
-            f"┣ <code>/dban [reason]</code> — Delete replied message &amp; ban\n"
-            f"┣ <code>/sban</code> — Silent ban (deletes command)\n"
-            f"┣ <code>/kick &lt;target&gt; [reason]</code> — Remove user\n"
-            f"┣ <code>/dkick</code> • <code>/skick</code> • <code>/kickme</code>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>RESTRICTIONS:</b>\n"
-            f"┣ <code>/mute &lt;target&gt; [reason]</code> — Restrict chatting\n"
-            f"┣ <code>/tmute &lt;target&gt; &lt;time&gt; [reason]</code> — Temp mute\n"
-            f"┣ <code>/unmute &lt;target&gt;</code> — Restore permissions\n"
-            f"┣ <code>/dmute</code> • <code>/smute</code>\n"
-            f"┣ <code>/purge</code> • <code>/spurge</code> • <code>/del</code>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>ROLES &amp; CHAT CONFIG:</b>\n"
-            f"┣ <code>/promote</code> • <code>/fullpromote</code> • <code>/demote</code>\n"
-            f"┣ <code>/settitle &lt;text&gt;</code> — Admin badge\n"
-            f"┣ <code>/settag &lt;text&gt;</code> / <code>/rmtag</code> — Member tag\n"
-            f"┣ <code>/pin [loud]</code> • <code>/unpin</code> • <code>/unpinall</code>\n"
-            f"┣ <code>/slowmode &lt;0|5s|10s|1m|1h&gt;</code>\n"
-            f"┣ <code>/invitelink</code> • <code>/revokeinvite</code>\n"
-            f"┣ <code>/setgtitle</code> • <code>/setgdesc</code> • <code>/delgpic</code>\n"
-            f"┣ <code>/admins</code> • <code>/bots</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🔴 <b>Moderation Commands</b> <i>(Group Admins • Works via /connect)</i>\n\n"
+            "• <code>/adminpanel</code> — Opens an interactive button panel for quick actions, lockdown &amp; Bot Health check.\n"
+            "• <code>/lockdown [on|off]</code> — Instantly freezes or restores chatting for all non-admins in the group.\n\n"
+            "<b>Bans &amp; Kicks:</b>\n"
+            "• <code>/ban [@user|id] [reason]</code> — Permanently bans a user (works by reply, <code>@username</code>, or ID) with a 1-tap Unban button.\n"
+            "• <code>/unban [@user|id]</code> — Unbans a previously banned member.\n"
+            "• <code>/tban [@user|id] &lt;time&gt; [reason]</code> — Temporarily bans a user. Example: <code>/tban @spammer 2h raid</code>.\n"
+            "• <code>/dban [reason]</code> — Reply to a message to delete it AND ban the sender.\n"
+            "• <code>/sban</code> — Silently bans the targeted user and deletes your command.\n"
+            "• <code>/kick [@user|id] [reason]</code> — Removes a user from the group (they can rejoin via link).\n"
+            "• <code>/dkick</code> — Reply to delete a message and kick the sender.\n"
+            "• <code>/skick</code> — Silently kicks the user and deletes your command.\n"
+            "• <code>/kickme</code> — Lets any member kick themselves out of the group.\n\n"
+            "<b>Mutes &amp; Message Cleaning:</b>\n"
+            "• <code>/mute [@user|id] [reason]</code> — Stops a user from sending messages.\n"
+            "• <code>/unmute [@user|id]</code> — Restores the group's full default permissions to the user.\n"
+            "• <code>/tmute [@user|id] &lt;time&gt; [reason]</code> — Temporarily mutes a user (e.g. <code>/tmute 30m spamming</code>).\n"
+            "• <code>/dmute</code> / <code>/smute</code> — Delete &amp; mute, or silent mute.\n"
+            "• <code>/purge</code> — Reply to an older message to delete everything from it down to your command.\n"
+            "• <code>/spurge</code> — Same as <code>/purge</code>, without sending a confirmation message.\n"
+            "• <code>/del</code> — Deletes the replied message and your command.\n\n"
+            "<b>Pins, Promotions, Tags &amp; Group Info:</b>\n"
+            "• <code>/pin [loud]</code> — Pins the replied message silently (add <code>loud</code> to notify members).\n"
+            "• <code>/unpin</code> / <code>/unpinall</code> — Unpins the replied/latest message, or all pinned messages.\n"
+            "• <code>/promote [@user] [title]</code> — Grants standard admin rights (and optional custom title).\n"
+            "• <code>/fullpromote [@user]</code> — Grants full admin rights matching Ruka's permissions.\n"
+            "• <code>/demote [@user]</code> — Removes a user's admin status.\n"
+            "• <code>/settitle [@user] &lt;title&gt;</code> — Sets a custom admin badge (max 16 chars).\n"
+            "• <code>/settag [@user] &lt;tag&gt;</code> / <code>/rmtag</code> — Sets or clears a custom member tag.\n"
+            "• <code>/slowmode &lt;0|5s|10s|30s|1m|5m|15m|1h&gt;</code> — Sets chat slowmode delay.\n"
+            "• <code>/invitelink</code> / <code>/revokeinvite</code> — Shows or resets the group's invite link.\n"
+            "• <code>/setgtitle &lt;name&gt;</code> / <code>/setgdesc &lt;text&gt;</code> / <code>/delgpic</code> — Edits group title, bio, or photo.\n"
+            "• <code>/admins</code> / <code>/bots</code> — Lists all human admins or admin bots in the group."
         ),
         "help_warns": (
-            f"{header('WARNINGS & ANTI-FLOOD', '🟠')}\n\n"
-            f"┏━⦿ <b>WARNING ENGINE:</b>\n"
-            f"┣ <code>/warn &lt;target&gt; [reason]</code> — Issue warning\n"
-            f"┣ <code>/dwarn</code> — Delete replied message &amp; warn\n"
-            f"┣ <code>/swarn</code> — Silent warning\n"
-            f"┣ <code>/rmwarn &lt;target&gt;</code> — Undo last warning\n"
-            f"┣ <code>/resetwarn &lt;target&gt;</code> — Reset to 0\n"
-            f"┣ <code>/warns &lt;target&gt;</code> — Detailed warning log\n"
-            f"┣ <code>/warnlimit &lt;n&gt;</code> — Limit (default: <code>3</code>)\n"
-            f"┣ <code>/warnmode &lt;ban|mute|kick|tban|tmute&gt;</code>\n"
-            f"┣ <code>/setwarntime &lt;dur|off&gt;</code> — Auto-expiry\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>ANTI-FLOOD SHIELD:</b>\n"
-            f"┣ <code>/setflood &lt;n|off&gt;</code> — Threshold limit\n"
-            f"┣ <code>/setfloodtimer &lt;msgs&gt; &lt;secs&gt;</code> — Window\n"
-            f"┣ <code>/floodmode &lt;ban|mute|kick|tmute|tban&gt;</code>\n"
-            f"┣ <code>/clearflood &lt;on|off&gt;</code> — Purge flood burst\n"
-            f"┣ <code>/flood</code> — View active settings\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🟠 <b>Warnings &amp; Anti-Flood</b> <i>(Group Admins • Works via /connect)</i>\n\n"
+            "<b>Warning System:</b>\n"
+            "• <code>/warn [@user|id] [reason]</code> — Gives 1 warning with a saved reason and an inline Undo button.\n"
+            "• <code>/dwarn [reason]</code> — Deletes the replied message AND warns the sender.\n"
+            "• <code>/swarn [reason]</code> — Silently warns the user and deletes your command.\n"
+            "• <code>/rmwarn</code> (<code>/unwarn</code>) — Removes the most recent warning from a user.\n"
+            "• <code>/resetwarn</code> (<code>/resetwarns</code>) — Clears all warnings for a user back to 0.\n"
+            "• <code>/warns [@user|id]</code> — Shows a user's warning count, saved reasons, expiry, and Undo/Reset buttons.\n"
+            "• <code>/warnlimit &lt;number&gt;</code> — Sets max warnings before punishment (default: <code>3</code>).\n"
+            "• <code>/warnmode &lt;ban|mute|kick|tban 1h|tmute 30m&gt;</code> — Sets the punishment at max warns.\n"
+            "• <code>/setwarntime &lt;time|off&gt;</code> — Auto-expires old warnings after a duration (e.g. <code>/setwarntime 12h</code>).\n\n"
+            "<b>Anti-Flood System:</b>\n"
+            "• <code>/setflood &lt;count|off&gt;</code> — Punishes anyone sending over <code>&lt;count&gt;</code> messages in the flood window.\n"
+            "• <code>/setfloodtimer &lt;msgs&gt; &lt;secs&gt;</code> — Customizes both message count and time window (e.g. <code>/setfloodtimer 6 4s</code>).\n"
+            "• <code>/floodmode &lt;ban|mute|kick|tban 1h|tmute 15m&gt;</code> — Chooses the punishment for flooders.\n"
+            "• <code>/clearflood &lt;on|off&gt;</code> — Automatically deletes the spam burst when flood triggers.\n"
+            "• <code>/flood</code> — Views current anti-flood configuration."
         ),
         "help_locks": (
-            f"{header('CONTENT LOCKS & FILTERS', '🟡')}\n\n"
-            f"┏━⦿ <b>LOCKS ENGINE (34 TYPES):</b>\n"
-            f"┣ <code>/lock &lt;type...&gt;</code> — Activate content lock\n"
-            f"┣ <code>/unlock &lt;type...&gt;</code> — Remove lock\n"
-            f"┣ <code>/locks</code> — Interactive toggle panel\n"
-            f"┣ <code>/locktypes</code> — List all 34 types\n"
-            f"┣ <code>/allowlist &lt;domain/@channel&gt;</code>\n"
-            f"┣ <code>/rmallowlist</code> • <code>/allowlists</code>\n"
-            f"┣ <code>/lockwarns &lt;on|off&gt;</code>\n"
-            f"┣ <code>/nightmode &lt;on|off&gt;</code>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>WORD BLOCKLIST:</b>\n"
-            f"┣ <code>/addblocklist &lt;word|\"phrase\"&gt; [reason]</code>\n"
-            f"┣ <code>/rmblocklist &lt;word&gt;</code> • <code>/blocklist</code>\n"
-            f"┣ <code>/blocklistmode &lt;del|warn|mute|ban&gt;</code>\n"
-            f"┣ <code>/blocklistdelete &lt;on|off&gt;</code>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>RESPONSE FILTERS:</b>\n"
-            f"┣ <code>/filter &lt;trigger&gt; &lt;reply&gt;</code>\n"
-            f"┣ <code>/stop &lt;trigger&gt;</code> • <code>/stopall</code> • <code>/filters</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🟡 <b>Locks, Allowlist, Blocklists &amp; Filters</b>\n\n"
+            "<b>Content Locks:</b>\n"
+            "• <code>/lock &lt;type...&gt;</code> — Auto-deletes locked content from non-admins (supports multiple, e.g. <code>/lock links gif</code>).\n"
+            "• <code>/unlock &lt;type...&gt;</code> — Unlocks one or more content types.\n"
+            "• <code>/locks</code> — Shows active locks with 1-tap Unlock buttons.\n"
+            "• <code>/locktypes</code> — Lists all 34 lock types: <code>all</code>, <code>links</code>, <code>url</code>, <code>invitelink</code>, <code>botlink</code>, <code>stickers</code>, <code>gif</code>, <code>photo</code>, <code>video</code>, <code>videonote</code>, <code>audio</code>, <code>voice</code>, <code>document</code>, <code>forwards</code>, <code>forwardchannel</code>, <code>forwarduser</code>, <code>media</code>, <code>spoiler</code>, <code>email</code>, <code>phone</code>, <code>command</code>, <code>anonchannel</code>, <code>cjk</code>, <code>cyrillic</code>, <code>poll</code>, <code>button</code>, <code>story</code>, <code>checklist</code>, <code>paidmedia</code>, <code>giveaway</code>, <code>game</code>, <code>contact</code>, <code>location</code>.\n"
+            "• <code>/allowlist &lt;domain/@channel&gt;</code> / <code>/rmallowlist</code> / <code>/allowlists</code> — Lets trusted links/channels bypass link locks.\n"
+            "• <code>/lockwarns &lt;on|off&gt;</code> — Automatically warns users when they send locked content.\n"
+            "• <code>/nightmode &lt;on|off&gt;</code> — Quickly locks/unlocks <code>media</code>, <code>stickers</code>, <code>gif</code>, and <code>links</code> together.\n\n"
+            "<b>Word Blocklists:</b>\n"
+            "• <code>/addblocklist &lt;word|\"phrase\"&gt; [reason]</code> — Blocks words or wildcards (e.g. <code>free*nitro</code>) with optional reason.\n"
+            "• <code>/rmblocklist &lt;word&gt;</code> / <code>/blocklist</code> — Removes or views blocklisted words.\n"
+            "• <code>/blocklistmode &lt;nothing|del|warn|mute|tmute|ban|tban|kick&gt;</code> — Sets action taken on match.\n"
+            "• <code>/blocklistdelete &lt;on|off&gt;</code> — Toggles deleting messages containing blocklisted words.\n\n"
+            "<b>Auto-Filters:</b>\n"
+            "• <code>/filter &lt;trigger|\"phrase\"&gt; &lt;reply&gt;</code> — Auto-replies on exact word match (supports media replies &amp; buttons!).\n"
+            "• <code>/stop &lt;trigger&gt;</code> / <code>/stopall</code> / <code>/filters</code> — Removes one filter, wipes all, or lists active filters."
         ),
         "help_feds": (
-            f"{header('SECURITY & FEDERATIONS', '🔵')}\n\n"
-            f"┏━⦿ <b>SECURITY SUITE:</b>\n"
-            f"┣ <code>/settings</code> — Comprehensive security console\n"
-            f"┣ <code>/welcome &lt;on|off&gt;</code> • <code>/cleanwelcome</code>\n"
-            f"┣ <code>/setwelcome</code> • <code>/resetwelcome</code> • <code>/testwelcome</code>\n"
-            f"┣ <code>/goodbye &lt;on|off&gt;</code> • <code>/setgoodbye</code>\n"
-            f"┣ <code>/captcha &lt;on|off&gt;</code> • <code>/captchamode &lt;button|math&gt;</code>\n"
-            f"┣ <code>/captchatime &lt;sec&gt;</code> • <code>/captchakick</code>\n"
-            f"┣ <code>/antiraid &lt;on|off&gt;</code> • <code>/autoraid &lt;n|off&gt;</code>\n"
-            f"┣ <code>/antichannel &lt;on|off&gt;</code> • <code>/antiscam</code>\n"
-            f"┣ <code>/cleanservice</code> • <code>/cleancommand</code>\n"
-            f"┣ <code>/autoapprove &lt;on|off&gt;</code>\n"
-            f"┣ <code>/approve</code> • <code>/unapprove</code> • <code>/approved</code>\n"
-            f"┣ <code>/report</code> or <code>@admin</code> (<code>/reports on|off</code>)\n"
-            f"┣ <code>/setlog &lt;id&gt;</code> • <code>/unsetlog</code> • <code>/logchannel</code>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>FEDERATIONS (GLOBAL SHIELD):</b>\n"
-            f"┣ <code>/newfed &lt;name&gt;</code> • <code>/delfed</code> • <code>/myfeds</code>\n"
-            f"┣ <code>/joinfed &lt;id&gt;</code> • <code>/leavefed</code> • <code>/fedinfo</code>\n"
-            f"┣ <code>/fpromote</code> • <code>/fdemote</code> • <code>/fedadmins</code>\n"
-            f"┣ <code>/fban &lt;target&gt; [reason]</code> • <code>/funban</code>\n"
-            f"┣ <code>/dfban</code> • <code>/sfban</code> • <code>/fbanlist</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🔵 <b>Security, CAPTCHA, Topics &amp; Federations</b>\n\n"
+            "<b>Dashboard &amp; Welcome/Goodbye:</b>\n"
+            "• <code>/settings</code> — Multi-tab interactive control panel + Bot Health permissions check.\n"
+            "• <code>/welcome &lt;on|off&gt;</code> / <code>/cleanwelcome &lt;on|off&gt;</code> — Toggles welcomes and auto-deleting old welcome messages.\n"
+            "• <code>/setwelcome &lt;text&gt;</code> / <code>/resetwelcome</code> / <code>/testwelcome</code> — Sets custom welcome (supports media replies, <code>{mention}</code>, <code>{first}</code>, <code>{username}</code>, <code>{id}</code>, <code>{chat}</code>, <code>{count}</code>, and buttons!).\n"
+            "• <code>/goodbye &lt;on|off&gt;</code> / <code>/setgoodbye &lt;text&gt;</code> / <code>/resetgoodbye</code> — Configures leave messages.\n\n"
+            "<b>CAPTCHA, Anti-Raid &amp; Protections:</b>\n"
+            "• <code>/captcha &lt;on|off&gt;</code> / <code>/captchamode &lt;button|math&gt;</code> — Requires new members to verify before chatting.\n"
+            "• <code>/captchatime &lt;30-600&gt;</code> / <code>/captchakick &lt;on|off&gt;</code> — Sets verification timeout and kick-on-fail.\n"
+            "• <code>/antiraid &lt;on|off&gt;</code> — Immediately kicks all new joins during a raid.\n"
+            "• <code>/autoraid &lt;count|off&gt;</code> — Auto-enables 15m Raid Shield if <code>&lt;count&gt;</code> users join within 10s.\n"
+            "• <code>/antichannel &lt;on|off&gt;</code> — Deletes &amp; bans users commenting disguised as channels.\n"
+            "• <code>/antiscam &lt;on|off&gt;</code> — Auto-mutes &amp; deletes crypto drainer / phishing spam.\n"
+            "• <code>/cleanservice &lt;on|off&gt;</code> / <code>/cleancommand &lt;on|off&gt;</code> — Cleans join/leave/pin service logs or user commands.\n"
+            "• <code>/autoapprove &lt;on|off&gt;</code> — Auto-approves join requests (while blocking GBanned/FBanned users).\n\n"
+            "<b>Topics, Approvals, Reports &amp; Logs:</b>\n"
+            "• <code>/newtopic &lt;name&gt;</code> / <code>/closetopic</code> / <code>/reopentopic</code> / <code>/deletetopic</code> — Manages Forum Topics.\n"
+            "• <code>/approve</code> / <code>/unapprove</code> / <code>/approval</code> / <code>/approved</code> / <code>/unapproveall</code> — Approved members bypass locks, flood &amp; blocklists.\n"
+            "• <code>/report</code> or <code>@admin</code> (<code>/reports on|off</code>) — Alerts admins with Warn/Mute/Ban/Delete buttons.\n"
+            "• <code>/setlog &lt;channel_id&gt;</code> / <code>/unsetlog</code> / <code>/logchannel</code> — Sends admin &amp; auto-mod logs to a channel.\n\n"
+            "<b>Federations (Cross-Group Bans):</b>\n"
+            "• <code>/newfed &lt;name&gt;</code> / <code>/delfed &lt;id&gt;</code> / <code>/myfeds</code> — Create, delete, or list your federations.\n"
+            "• <code>/joinfed &lt;id&gt;</code> / <code>/leavefed</code> / <code>/fedinfo</code> — Link your group to a federation.\n"
+            "• <code>/fpromote</code> / <code>/fdemote</code> / <code>/fedadmins</code> — Manage Federation Admins.\n"
+            "• <code>/fban [@user] [reason]</code> / <code>/dfban</code> / <code>/sfban</code> / <code>/funban</code> / <code>/fbanlist</code> — Ban/unban across all groups in the federation."
         ),
         "help_notes": (
-            f"{header('NOTES & DATA MIGRATION', '🟣')}\n\n"
-            f"┏━⦿ <b>RULES &amp; DIRECTIVES:</b>\n"
-            f"┣ <code>/setrules &lt;text&gt;</code> — Configure rules\n"
-            f"┣ <code>/rules</code> — Display rules\n"
-            f"┣ <code>/resetrules</code> — Clear rules\n"
-            f"┣ <code>/privaterules &lt;on|off&gt;</code> — Deliver in PM\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>MEDIA NOTES:</b>\n"
-            f"┣ <code>/save &lt;name&gt; [text]</code> — Save text or media\n"
-            f"┣ <code>/get &lt;name&gt;</code> or <code>#name</code> — Retrieve note\n"
-            f"┣ <code>/notes</code> — Index all saved notes\n"
-            f"┣ <code>/clear &lt;name&gt;</code> • <code>/clearall</code>\n"
-            f"┣ <i>Buttons: <code>[Label](buttonurl://url:same)</code></i>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>MIGRATION &amp; OVERRIDES:</b>\n"
-            f"┣ <code>/export</code> — Full JSON backup\n"
-            f"┣ <code>/import</code> — 1-click import from Ruka or Rose\n"
-            f"┣ <code>/disable &lt;cmd&gt;</code> • <code>/enable &lt;cmd&gt;</code>\n"
-            f"┣ <code>/disabled</code> • <code>/disabledel &lt;on|off&gt;</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🟣 <b>Rules, Notes, Import/Export &amp; Disabling</b>\n\n"
+            "<b>Group Rules:</b>\n"
+            "• <code>/setrules &lt;text&gt;</code> — Saves the official rules for your group.\n"
+            "• <code>/rules</code> — Displays the saved rules (uses private ephemeral view in groups when Private Rules is ON).\n"
+            "• <code>/resetrules</code> — Clears the group's rules.\n"
+            "• <code>/privaterules &lt;on|off&gt;</code> — Sends rules privately instead of spamming chat.\n\n"
+            "<b>Media &amp; Text Notes:</b>\n"
+            "• <code>/save &lt;name&gt; [text]</code> — Saves a reusable note (reply to photos, GIFs, videos, stickers, or docs to save media notes!).\n"
+            "• <code>/get &lt;name&gt;</code> or <code>#name</code> — Fetches a saved note anytime in chat.\n"
+            "• <code>/notes</code> — Lists all saved notes in the chat.\n"
+            "• <code>/clear &lt;name&gt;</code> / <code>/clearall</code> — Deletes one note or wipes all notes.\n"
+            "• <i>Button Syntax:</i> Add <code>[Visit](buttonurl://https://example.com)</code> in notes/filters/welcomes (append <code>:same</code> for side-by-side buttons).\n\n"
+            "<b>Group Export &amp; Rose Migration:</b>\n"
+            "• <code>/export</code> — Exports all rules, notes, filters, locks, allowlist, blocklists &amp; settings as a JSON file.\n"
+            "• <code>/import</code> — Reply to a Ruka <code>.json</code> or Miss Rose export <code>.txt/.json</code> file to import everything in 1 command!\n\n"
+            "<b>Command Disabling:</b>\n"
+            "• <code>/disable &lt;cmd&gt;</code> — Blocks non-admins from using a command in the group.\n"
+            "• <code>/enable &lt;cmd&gt;</code> / <code>/disabled</code> — Re-enables a command or lists disabled ones.\n"
+            "• <code>/disabledel &lt;on|off&gt;</code> — Auto-deletes attempts to run disabled commands."
         ),
         "help_econ": (
-            f"{header('ECONOMY & GEAR SHOP', '🟢')}\n\n"
-            f"┏━⦿ <b>DOSSIER &amp; RANK:</b>\n"
-            f"┣ <code>/info [target]</code> — Full 4K Trainer Dossier\n"
-            f"┣ <code>/rank [target]</code> — Progression &amp; Perks\n"
-            f"┣ <i>Perks: +3% DMG &amp; +20 Daily 💎 per Rank Star</i>\n"
-            f"┣ <code>/leaderboard</code> (<code>/lb</code>) — Global Top 10\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>VAULT &amp; ROTATING SHOP:</b>\n"
-            f"┣ <code>/daily</code> — Base gems + Rank + Streak bonus\n"
-            f"┣ <code>/bal [target]</code> — Check wealth balance\n"
-            f"┣ <code>/gift &lt;amount&gt;</code> — Transfer (0% family tax)\n"
-            f"┣ <code>/shop</code> — 15h Flash Deals (-20% OFF)\n"
-            f"┣ <code>/inv</code> — Inventory with 1-tap activation\n"
-            f"┣ <code>/use &lt;energy|lucky|xp&gt;</code> — Activate booster\n"
-            f"┣ <code>/sell &lt;item&gt; [qty]</code> — Liquidate for 50% value\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🟢 <b>Gems Economy, ELITE Cards &amp; 15h Gear Shop</b>\n\n"
+            "<b>Profile &amp; Progression:</b>\n"
+            "• <code>/info [target]</code> — Generates your ELITE Trainer Card with Rank-colored aura, Stars, Combat Power, Gems, XP, Rep, Duel W/L, Bio, Family &amp; Gear.\n"
+            "• <code>/rank [target]</code> — Shows your Rank Card, Combat/Daily Rank Perks (<code>+3% DMG</code> &amp; <code>+20 Daily 💎</code> per ★), and XP progress.\n"
+            "• <i>Ranks:</i> <code>Newcomer</code> → <code>Apprentice</code> → <code>Vanguard</code> → <code>Phantom</code> → <code>Archon</code> → <code>Grandmaster</code> → <code>Ruka's Favorite</code> → <code>Mythic Sovereign</code>.\n"
+            "• <code>/leaderboard</code> (<code>/lb</code>) — Interactive leaderboard for Top XP, Richest Gems, Top Rep &amp; Duel Wins.\n\n"
+            "<b>Currency &amp; 15h Shop:</b>\n"
+            "• <code>/daily</code> — Claims <code>200–320 💎</code> + Rank★ bonus + Streak bonus + Gold Ring bonus every 24h.\n"
+            "• <code>/bal [target]</code> — Shows Gems, 25% max wager, XP, Rank, Rep, Gear, Slots left &amp; Duel Winrate.\n"
+            "• <code>/gift &lt;amount&gt;</code> (<code>/give</code>) — Reply to send Gems (requires 150 XP; max 5,000/day; <b>0% tax</b> for Spouse &amp; Family!).\n"
+            "• <code>/shop</code> — 15h Flash Deals (-20% OFF), Combat Gear, and Boosters.\n"
+            "• <code>/inv</code> — Inventory with 1-tap Use buttons.\n"
+            "• <code>/use &lt;energy|lucky|xp&gt;</code> — Activate booster.\n"
+            "• <code>/sell &lt;item&gt; [qty]</code> — Liquidate for 50% value."
         ),
         "help_games": (
-            f"{header('TACTICAL COMBAT & CASINO', '⚔️')}\n\n"
-            f"┏━⦿ <b>TACTICAL PVP DUELS:</b>\n"
-            f"┣ <code>/duel [bet]</code> — Turn-based combat\n"
-            f"┣ Actions: Strike (Crit), Ultimate (Bleed),\n"
-            f"┣ Guard (Counter), Items (Energy/Smoke Bomb)\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>MYTHIC RAID BOSSES:</b>\n"
-            f"┣ <code>/boss</code> — Multi-phase co-op raid\n"
-            f"┣ Mechanics: Armor Penetration, Rage Ultimates,\n"
-            f"┣ Raider HP &amp; Fatal Executions (Max 2/day)\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>STEALS &amp; HEISTS:</b>\n"
-            f"┣ <code>/rob</code> — Siphon gems (Stealth/Armor check)\n"
-            f"┣ <code>/kill</code> — Eliminate target &amp; loot 15% (Heir sync)\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>CASINO &amp; MINI-GAMES (25% CAP):</b>\n"
-            f"┣ <code>/bet &lt;amt|25%|max&gt; [h|t]</code> — Coin Flip\n"
-            f"┣ <code>/slot &lt;amt|25%&gt;</code> — 3-Reel Slots (6x 777)\n"
-            f"┣ <code>/rps [bet]</code> • <code>/guess [bet]</code> • <code>/trivia</code>\n"
-            f"┣ <code>/dart</code> • <code>/basket</code> • <code>/bowl</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "⚔️ <b>Tactical Duels, Hardcore Raid Bosses &amp; Casino</b>\n\n"
+            "<b>Combat &amp; Boss Raids:</b>\n"
+            "• <code>/duel [bet]</code> — Turn-based PvP (Strike, Ultimate, Guard, Items, Timeout)\n"
+            "• <code>/boss</code> — Multi-phase Raid Bosses with Armor Penetration, Rage Ultimates &amp; Raider HP\n"
+            "• <code>/rob</code> / <code>/kill</code> — Gear-balanced heists &amp; eliminations (Family-safe)\n"
+            "• <code>/bet &lt;amt|25%|max&gt; [h|t]</code> — Coin Flip (Max 25% wealth wager)\n"
+            "• <code>/slot &lt;amt|25%&gt;</code> — 3-Reel Slots (6x 777; 10 spins/day)\n"
+            "• <code>/rps [bet]</code> • <code>/guess [bet]</code> • <code>/trivia</code> • <code>/dart</code> • <code>/basket</code> • <code>/bowl</code>"
         ),
         "help_family": (
-            f"{header('ROMANCE & FAMILY LINEAGE', '🌸')}\n\n"
-            f"┏━⦿ <b>MARRIAGE &amp; DATING:</b>\n"
-            f"┣ <code>/marry</code> — Propose marriage to partner\n"
-            f"┣ <code>/divorce</code> — Dissolve union &amp; reset heir\n"
-            f"┣ <code>/partner</code> — Duration &amp; Ring status\n"
-            f"┣ <code>/date</code> — 4-location couple excursion\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>NAKAMA LINEAGE:</b>\n"
-            f"┣ <code>/adopt</code> — Add Child to family\n"
-            f"┣ <code>/sibling</code> — Auto-matches Brother/Sister\n"
-            f"┣ <code>/makemom</code> • <code>/makedad</code> • <code>/cousin</code> • <code>/pet</code>\n"
-            f"┣ <code>/disown</code> • <code>/runaway</code> • <code>/familyinfo</code>\n"
-            f"┣ <code>/tree</code> — Render graphical Family Tree\n"
-            f"┣ <code>/setheir</code> • <code>/heir</code> — Legacy gem inheritance\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🌸 <b>Marriage, Interactive Dates &amp; Family Tree</b>\n\n"
+            "<b>Marriage &amp; Romance:</b>\n"
+            "• <code>/marry</code> — Propose marriage to partner\n"
+            "• <code>/divorce</code> — Dissolve union &amp; reset heir\n"
+            "• <code>/partner</code> — Duration &amp; Ring status\n"
+            "• <code>/date</code> — 4-location romantic date for couple Gems\n\n"
+            "<b>Nakama Lineage:</b>\n"
+            "• <code>/adopt</code> • <code>/sibling</code> (Auto-matches Brother/Sister!) • <code>/makemom</code> • <code>/makedad</code> • <code>/cousin</code> • <code>/pet</code>\n"
+            "• <code>/disown</code> • <code>/runaway</code> • <code>/familyinfo</code>\n"
+            "• <code>/tree</code> — Render graphical Family Tree image\n"
+            "• <code>/setheir</code> • <code>/heir</code> — Legacy gem inheritance on kill"
         ),
         "help_social": (
-            f"{header('IDENTITY & EXPRESSION', '🎭')}\n\n"
-            f"┏━⦿ <b>PROFILE &amp; REPUTATION:</b>\n"
-            f"┣ <code>/rep</code> — Grant +1 respect (1h cooldown)\n"
-            f"┣ <code>/toprep</code> — Global respect leaderboard\n"
-            f"┣ <code>/gender &lt;male|female|other&gt;</code>\n"
-            f"┣ <code>/bio &lt;text&gt;</code> — Set 180-char profile bio\n"
-            f"┣ <code>/lovecalc [a b]</code> — Compatibility &amp; Ship\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>DAILY-SEEDED METERS:</b>\n"
-            f"┣ <code>/simprate</code> • <code>/iq</code> • <code>/waifurate</code>\n"
-            f"┣ <code>/luck</code> • <code>/power</code> • <code>/love</code> • <code>/ship</code>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>ANIME GIF REACTIONS:</b>\n"
-            f"┣ <code>/hug</code> • <code>/kiss</code> • <code>/slap</code> • <code>/pat</code> • <code>/cuddle</code>\n"
-            f"┣ <code>/poke</code> • <code>/wink</code> • <code>/cringe</code> • <code>/bite</code> • <code>/bonk</code>\n"
-            f"┣ <code>/blush</code> • <code>/cry</code> • <code>/dance</code> • <code>/smile</code> • <code>/wave</code>\n"
-            f"┣ <code>/highfive</code> • <code>/handhold</code> • <code>/tickle</code> • <code>/yeet</code>\n"
-            f"┣ <code>/happy</code> • <code>/smug</code> • <code>/glare</code> • <code>/sleep</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🎭 <b>Identity &amp; 23 Anime GIF Reactions</b>\n\n"
+            "• <code>/rep</code> — Grant +1 respect (1h cooldown)\n"
+            "• <code>/toprep</code> — Global respect leaderboard\n"
+            "• <code>/gender &lt;male|female|other&gt;</code> — Syncs Sibling titles\n"
+            "• <code>/bio &lt;text&gt;</code> — Set 180-char profile bio\n"
+            "• <code>/lovecalc [a b]</code> — Compatibility &amp; Ship name\n"
+            "• <b>Meters:</b> <code>/simprate</code>, <code>/iq</code>, <code>/waifurate</code>, <code>/luck</code>, <code>/power</code>, <code>/love</code>, <code>/ship</code>\n"
+            "• <b>GIFs (with Return Buttons!):</b> <code>/hug</code>, <code>/kiss</code>, <code>/slap</code>, <code>/pat</code>, <code>/cuddle</code>, <code>/poke</code>, <code>/wink</code>, <code>/cringe</code>, <code>/bite</code>, <code>/bonk</code>, <code>/blush</code>, <code>/cry</code>, <code>/dance</code>, <code>/smile</code>, <code>/wave</code>, <code>/highfive</code>, <code>/handhold</code>, <code>/tickle</code>, <code>/yeet</code>, <code>/happy</code>, <code>/smug</code>, <code>/glare</code>, <code>/sleep</code>"
         ),
         "help_anime": (
-            f"{header('ANILIST & MEDIA SCANNER', '🎬')}\n\n"
-            f"┏━⦿ <b>LIVE VISION &amp; REVERSE SCAN:</b>\n"
-            f"┣ <code>/search [query]</code> — Multi-engine scanner\n"
-            f"┣ Reply to image/sticker/video to extract:\n"
-            f"┣ Visual ID, Anime Episode &amp; Timestamp,\n"
-            f"┣ SauceNAO Source &amp; Google Lens results\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>ENCYCLOPEDIA:</b>\n"
-            f"┣ <code>/anime &lt;query&gt;</code> • <code>/manga &lt;query&gt;</code>\n"
-            f"┣ <code>/character &lt;name&gt;</code> (Height/Bust/Seiyuu)\n"
-            f"┣ <code>/staff &lt;name&gt;</code> • <code>/studio &lt;name&gt;</code>\n"
-            f"┣ <code>/topanime</code> • <code>/topmanga</code> • <code>/season</code>\n"
-            f"┣ <code>/airing &lt;name&gt;</code> • <code>/schedule</code>\n"
-            f"┣ <code>/randomanime</code> • <code>/quote</code>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>ACCOUNT SYNCHRONIZATION:</b>\n"
-            f"┣ <code>/setanilist [username]</code> — 1-Tap OAuth sync\n"
-            f"┣ <code>/myanilist</code> — Profiles &amp; Favorites\n"
-            f"┣ <code>/watching</code> • <code>/nextep</code> • <code>/compare</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🎬 <b>AniList &amp; Media Scanner</b>\n\n"
+            "• <code>/search [query]</code> — Reply to any photo/sticker/GIF to scan via Google Lens, AI Vision, trace.moe &amp; SauceNAO\n"
+            "• <code>/anime &lt;query&gt;</code> / <code>/manga &lt;query&gt;</code> — Interactive cards (Synopsis, Cast, Similar, Prequel/Sequel)\n"
+            "• <code>/character &lt;name&gt;</code> (Height, Bust &amp; Sizes)\n"
+            "• <code>/staff &lt;name&gt;</code> • <code>/studio &lt;name&gt;</code> • <code>/topanime</code> • <code>/topmanga</code>\n"
+            "• <code>/season</code> • <code>/airing</code> • <code>/schedule</code> • <code>/randomanime</code> • <code>/quote</code>\n"
+            "• <code>/setanilist</code> (1-Tap OAuth!) • <code>/myanilist</code> • <code>/watching</code> • <code>/nextep</code> • <code>/compare</code>"
         ),
         "help_ai": (
-            f"{header('AI INTELLIGENCE & UTILITIES', '🤖')}\n\n"
-            f"┏━⦿ <b>NEURAL CONVERSATION:</b>\n"
-            f"┣ <code>/ruka &lt;query&gt;</code> — Chat with Ruka AI\n"
-            f"┣ <code>/ai off|on|status</code> — Toggle auto-chat\n"
-            f"┣ <code>/clearai</code> — Flush conversation context\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>CREATIVE &amp; TRANSCRIPTION:</b>\n"
-            f"┣ <code>/imagine &lt;prompt&gt;</code> — FLUX.1 AI artwork\n"
-            f"┣ <code>/transcribe</code> (<code>/stt</code>) — Voice notes to text\n"
-            f"┣ <code>/roast</code> • <code>/compliment</code> • <code>/animeidea</code>\n"
-            f"┣ <code>/emojify</code> • <code>/summarize</code> • <code>/translate</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "🤖 <b>AI Intelligence &amp; Utilities</b>\n\n"
+            "• <code>/ruka &lt;query&gt;</code> — Chat with Ruka AI\n"
+            "• <code>/ai off|on|status</code> — Toggle auto-chat\n"
+            "• <code>/clearai</code> — Flush conversation context\n"
+            "• <code>/imagine &lt;prompt&gt;</code> — FLUX.1 AI artwork\n"
+            "• <code>/transcribe</code> (<code>/stt</code>) — Voice notes to text\n"
+            "• <code>/roast</code> • <code>/compliment</code> • <code>/animeidea</code>\n"
+            "• <code>/emojify</code> • <code>/summarize</code> • <code>/translate</code>"
         ),
         "help_misc": (
-            f"{header('CONNECTIONS & UTILITIES', '⚙️')}\n\n"
-            f"┏━⦿ <b>REMOTE MANAGEMENT:</b>\n"
-            f"┣ <code>/connect [chat_id]</code> — Manage group from PM\n"
-            f"┣ <code>/disconnect</code> • <code>/reconnect</code> • <code>/connection</code>\n"
-            f"┣ <code>/groupstats</code> • <code>/id</code> • <code>/ping</code>\n"
-            f"┣ <code>/afk [reason]</code> • <code>/privacy</code>\n"
-            f"┗━━━━━━━━━━━━⦿\n\n"
-            f"┏━⦿ <b>UTILITY SUITE:</b>\n"
-            f"┣ <code>/cat</code> (<code>/catbox</code>) — Upload media to Catbox\n"
-            f"┣ <code>/qr &lt;text|url&gt;</code> — Generate QR Code\n"
-            f"┣ <code>/short &lt;url&gt;</code> — Link shortener\n"
-            f"┣ <code>/paste &lt;text&gt;</code> — Create online paste\n"
-            f"┣ <code>/poll Q | Opt1 | Opt2</code> — Native poll\n"
-            f"┣ <code>/choose</code> • <code>/decide</code> • <code>/toss</code> • <code>/insult</code>\n"
-            f"┣ <code>/spoiler</code> • <code>/mock</code> • <code>/reverse</code> • <code>/vapor</code>\n"
-            f"┣ <code>/morse</code> • <code>/tiny</code> • <code>/count</code> • <code>/define</code>\n"
-            f"┣ <code>/fact</code> • <code>/joke</code> • <code>/catpic</code> • <code>/dog</code>\n"
-            f"┗━━━━━━━━━━━━⦿"
+            "⚙️ <b>Connections &amp; Utilities</b>\n\n"
+            "• <code>/connect [chat_id]</code> — Manage group from PM\n"
+            "• <code>/disconnect</code> • <code>/reconnect</code> • <code>/connection</code>\n"
+            "• <code>/groupstats</code> • <code>/id</code> • <code>/ping</code> • <code>/afk</code> • <code>/privacy</code>\n"
+            "• <code>/cat</code> (Catbox upload) • <code>/qr</code> • <code>/short</code> • <code>/paste</code>\n"
+            "• <code>/poll</code> • <code>/choose</code> • <code>/decide</code> • <code>/toss</code> • <code>/insult</code>\n"
+            "• <code>/spoiler</code> (text or media!) • <code>/mock</code> • <code>/reverse</code> • <code>/vapor</code> • <code>/clap</code> • <code>/morse</code> • <code>/tiny</code> • <code>/count</code> • <code>/define</code> • <code>/fact</code> • <code>/joke</code> • <code>/catpic</code> • <code>/dog</code>"
         ),
     }
 
