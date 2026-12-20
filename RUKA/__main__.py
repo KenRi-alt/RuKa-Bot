@@ -6,6 +6,7 @@ import threading
 import traceback
 from collections import OrderedDict
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ParseMode
@@ -58,6 +59,10 @@ _CMD_RATE = _TinyWindow(500)
 _ERR_DEDUP = _TinyWindow(80)
 _BOT_USERNAME = "RuukaChan_bot"
 _CMD_COUNTER = 0
+
+
+def _as_iter(val) -> list:
+    return list(val) if isinstance(val, (list, tuple, set)) else []
 
 
 def _anilist_callback_html(bot_username: str) -> str:
@@ -128,9 +133,23 @@ async def start_web_server() -> web.AppRunner | None:
         return None
 
 
+async def keep_alive():
+    url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL") or "https://keny20-ruka.hf.space"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        while True:
+            await asyncio.sleep(600)
+            try:
+                async with session.get(url) as resp:
+                    LOGGER.info(f"[KEEP-ALIVE] {url} -> {resp.status}")
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+
+
 async def _is_staff(uid: int) -> bool:
     for grp in (CONFIG.OWNER_LIST, CONFIG.DEV_LIST, CONFIG.SUDO_LIST):
-        if isinstance(grp, (list, tuple, set)) and uid in grp:
+        if uid in _as_iter(grp):
             return True
     try:
         return uid in (await get_all_staff())
@@ -253,6 +272,7 @@ async def main():
         LOGGER.warning(f"[DB] Pre-warm skipped: {e}")
 
     bot = Bot(token=CONFIG.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    ka_task = None
 
     try:
         me = await bot.get_me()
@@ -315,6 +335,8 @@ async def main():
         for r in routers:
             dp.include_router(r)
 
+        ka_task = asyncio.create_task(keep_alive())
+
         try:
             await bot.set_my_commands([
                 BotCommand(command="start", description="Start Ruka"),
@@ -364,6 +386,7 @@ async def main():
         await bot.delete_webhook(drop_pending_updates=True)
         allowed = dp.resolve_used_update_types()
         is_main = threading.current_thread() is threading.main_thread()
+
         while True:
             try:
                 await dp.start_polling(
@@ -394,6 +417,8 @@ async def main():
                 await set_bot_config("total_cmds", str(prev + _CMD_COUNTER))
             except Exception:
                 pass
+        if ka_task:
+            ka_task.cancel()
         if web_runner:
             await web_runner.cleanup()
         await bot.session.close()
