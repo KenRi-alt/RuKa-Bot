@@ -48,7 +48,19 @@ VALID_ITEMS = {
 }
 
 
+def _host_ram_mb() -> int:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return max(1, int(line.split()[1]) // 1024)
+    except Exception:
+        pass
+    return 16384
+
+
 def _ram_tuple() -> tuple[int, int]:
+    host_mb = _host_ram_mb()
     for cur_p, max_p in [
         ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
         ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
@@ -56,11 +68,15 @@ def _ram_tuple() -> tuple[int, int]:
         try:
             used = int(open(cur_p).read().strip()) // (1024 * 1024)
             raw_max = open(max_p).read().strip()
-            lim = 512 if raw_max == "max" or int(raw_max) > 4 * 1024**3 else max(1, int(raw_max) // (1024 * 1024))
+            if raw_max == "max":
+                lim = host_mb
+            else:
+                lim_mb = int(raw_max) // (1024 * 1024)
+                lim = host_mb if lim_mb > host_mb else max(1, lim_mb)
             return used, lim
         except Exception:
             pass
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024, 512
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024, host_mb
 
 
 class _RingHandler(logging.Handler):
@@ -340,7 +356,7 @@ async def _render_graph(bot, mode: str = "sys") -> BytesIO:
 @router.message(Command("graph", prefix="/!"))
 async def graph_cmd(message: Message):
     if not await is_sudo(message.from_user.id):
-        return await message.reply("💢 Staff only!", parse_mode="HTML")
+        return
     mode = "eco" if len(message.text.split()) > 1 and message.text.split()[1].lower().startswith("ec") else "sys"
     wait = await message.reply("📊 <i>Rendering live telemetry graph...</i>", parse_mode="HTML")
     img = await _render_graph(message.bot, mode)
@@ -401,7 +417,7 @@ async def _panel_text_markup() -> tuple[str, InlineKeyboardMarkup]:
 @router.message(Command("ownerpanel", "devpanel", prefix="/!"))
 async def owner_panel_cmd(message: Message):
     if not await is_dev(message.from_user.id):
-        return await message.reply("💢 Owner / Dev only!", parse_mode="HTML")
+        return
     txt, kb = await _panel_text_markup()
     await message.reply(txt, reply_markup=kb, parse_mode="HTML")
 
@@ -409,7 +425,7 @@ async def owner_panel_cmd(message: Message):
 @router.message(Command("logs", "errors", "netcheck", prefix="/!"))
 async def diag_stream_cmds(message: Message):
     if not await is_dev(message.from_user.id):
-        return await message.reply("💢 Dev / Owner only!", parse_mode="HTML")
+        return
     cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
 
     if cmd == "netcheck":
@@ -441,7 +457,7 @@ async def diag_stream_cmds(message: Message):
 async def owner_callbacks(query: CallbackQuery):
     uid = query.from_user.id
     if not await is_dev(uid):
-        return await query.answer("❌ Dev / Owner only!", show_alert=True)
+        return await query.answer()
     d = query.data
     parts = d.split("_")
     act = parts[1]
@@ -549,7 +565,7 @@ async def owner_callbacks(query: CallbackQuery):
 
     if act == "fsoff":
         if not await is_owner(uid):
-            return await query.answer("❌ Owner only!", show_alert=True)
+            return await query.answer()
         await db.set_bot_config("forcesub", None)
         txt, kb = await _panel_text_markup()
         await query.message.edit_text(txt, reply_markup=kb, parse_mode="HTML")
@@ -577,7 +593,7 @@ async def owner_callbacks(query: CallbackQuery):
 
     if act == "rstask":
         if not await is_owner(uid):
-            return await query.answer("❌ Owner only!", show_alert=True)
+            return await query.answer()
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="⚠️ Confirm Restart", callback_data="own_rstgo", style="danger"),
             InlineKeyboardButton(text="🔙 Cancel", callback_data="own_back", style="success"),
@@ -587,7 +603,7 @@ async def owner_callbacks(query: CallbackQuery):
 
     if act == "rstgo":
         if not await is_owner(uid):
-            return await query.answer("❌ Owner only!", show_alert=True)
+            return await query.answer()
         await query.answer("🔄 Restarting...", show_alert=True)
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
@@ -597,7 +613,7 @@ async def owner_callbacks(query: CallbackQuery):
 
     if act == "wi":
         if not await is_owner(uid):
-            return await query.answer("❌ Owner only!", show_alert=True)
+            return await query.answer()
         sub, tid = parts[2], int(parts[3])
         if sub == "gems":
             await db.update_user_stats(tid, gems=1000)
@@ -625,7 +641,7 @@ async def owner_callbacks(query: CallbackQuery):
 
     if act == "prune":
         if not await is_owner(uid):
-            return await query.answer("❌ Owner only!", show_alert=True)
+            return await query.answer()
         pool = await db.get_pool()
         async with pool.acquire() as c:
             cids = [r["chat_id"] for r in await c.fetch("SELECT chat_id FROM chat_settings")]
@@ -649,7 +665,7 @@ async def owner_callbacks(query: CallbackQuery):
 @router.message(Command("whois", prefix="/!"))
 async def whois_cmd(message: Message):
     if not await is_sudo(message.from_user.id):
-        return await message.reply("💢 Staff only!", parse_mode="HTML")
+        return
     tid, _ = await _resolve_uid_arg(message)
     if not tid and message.reply_to_message and message.reply_to_message.from_user:
         tid = message.reply_to_message.from_user.id
@@ -719,7 +735,7 @@ async def _build_chats_page(bot, page: int = 0) -> tuple[str, InlineKeyboardMark
 @router.message(Command("chats", "chatinfo", prefix="/!"))
 async def chats_cmds(message: Message):
     if not await is_dev(message.from_user.id):
-        return await message.reply("💢 Dev / Owner only!", parse_mode="HTML")
+        return
     cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
     if cmd == "chats":
         p = message.text.split()
@@ -739,7 +755,7 @@ async def chats_cmds(message: Message):
 @router.message(Command("broadcast", "announce", "forcesub", "maintenance", prefix="/!"))
 async def global_ops(message: Message):
     if not await is_owner(message.from_user.id):
-        return await message.reply("💢 Owner only!", parse_mode="HTML")
+        return
     cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
 
     if cmd == "forcesub":
@@ -830,14 +846,14 @@ async def global_ops(message: Message):
 @router.message(Command("stats", "botinfo", "sysinfo", "pipcheck", "env", "clearcache", prefix="/!"))
 async def diag_cmds(message: Message):
     if not await is_sudo(message.from_user.id):
-        return await message.reply("💢 Staff only!", parse_mode="HTML")
+        return
     cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
     used, lim = _ram_tuple()
 
     if cmd == "stats":
         return await message.reply(f"📊 <b>Uptime:</b> <code>{get_uptime()}</code> • <b>RAM:</b> <code>{used}/{lim} MB ({round(used/lim*100,1)}%)</code> • <b>Py:</b> <code>{sys.version.split()[0]}</code>", parse_mode="HTML")
     if not await is_dev(message.from_user.id):
-        return await message.reply("💢 Dev / Owner only!", parse_mode="HTML")
+        return
     if cmd == "botinfo":
         me = await message.bot.get_me()
         return await message.reply(f"🤖 <b>{html.escape(me.full_name)}</b> (<code>@{me.username}</code> | <code>{me.id}</code>)", parse_mode="HTML")
@@ -858,7 +874,7 @@ async def diag_cmds(message: Message):
 @router.message(Command("send", "leavechat", "sudolist", "addsudo", "rmsudo", "adddev", "rmdev", prefix="/!"))
 async def remote_staff_cmds(message: Message):
     if not await is_sudo(message.from_user.id):
-        return await message.reply("💢 Staff only!", parse_mode="HTML")
+        return
     cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
 
     if cmd == "sudolist":
@@ -870,7 +886,7 @@ async def remote_staff_cmds(message: Message):
             parse_mode="HTML",
         )
     if not await is_owner(message.from_user.id):
-        return await message.reply("💢 Owner only!", parse_mode="HTML")
+        return
     if cmd == "leavechat":
         p = message.text.split()
         cid = int(p[1]) if len(p) > 1 and p[1].lstrip("-").isdigit() else message.chat.id
@@ -903,7 +919,7 @@ async def remote_staff_cmds(message: Message):
 @router.message(Command("setbotcmds", "clearbotcmds", "setbotname", "setbotdesc", "setbotshort", "webhookinfo", "flushupdates", prefix="/!"))
 async def bot_profile_cmds(message: Message):
     if not await is_dev(message.from_user.id):
-        return await message.reply("💢 Dev / Owner only!", parse_mode="HTML")
+        return
     cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
     if cmd == "setbotcmds":
         await message.bot.set_my_commands([
@@ -930,7 +946,7 @@ async def bot_profile_cmds(message: Message):
         i = await message.bot.get_webhook_info()
         return await message.reply(f"🌐 <b>Webhook:</b> <code>{html.escape(i.url or 'Polling')}</code> • <b>Pending:</b> <code>{i.pending_update_count}</code>", parse_mode="HTML")
     if not await is_owner(message.from_user.id):
-        return await message.reply("💢 Owner only!", parse_mode="HTML")
+        return
     p = message.text.split(None, 1)
     if len(p) < 2:
         return
@@ -949,7 +965,7 @@ async def bot_profile_cmds(message: Message):
 ))
 async def god_cmds(message: Message):
     if not await is_sudo(message.from_user.id):
-        return await message.reply("💢 Staff only!", parse_mode="HTML")
+        return
     cmd = message.text.split()[0].lstrip("/!").split("@")[0].lower()
     pool = await db.get_pool()
 
@@ -987,7 +1003,7 @@ async def god_cmds(message: Message):
         return await message.reply(f"✅ <b>Bot-Unbanned</b> <code>{uid}</code>!", parse_mode="HTML")
 
     if not await is_owner(message.from_user.id):
-        return await message.reply("💢 Owner only!", parse_mode="HTML")
+        return
 
     if cmd == "restart":
         await message.reply("🔄 <b>Restarting Ruka...</b> 💓", parse_mode="HTML")
