@@ -1,13 +1,15 @@
 import html
+from io import BytesIO
+
 import aiohttp
 from aiogram import Router, F
 from aiogram.filters import CommandStart, Command
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
 
 from RUKA import CONFIG
 from RUKA.utils.db import get_all_staff, set_bot_config, get_rules
-from RUKA.utils.ui import header, field, section, mention_html
+from RUKA.utils.image_gen import generate_start_banner
 
 router = Router()
 
@@ -25,23 +27,13 @@ async def _is_staff(uid: int) -> bool:
 
 
 def _pm_start_caption(full_name: str) -> str:
-    hdr = header("RUKA SARASHINA", "🌸")
-    sec_info = section("GUARDIAN CORE", [
-        ("Identity", "All-in-One Group Defense & Anime Companion"),
-        ("Version", "Enterprise Edition 2.5"),
-        ("Interface", "Aesthetic 2026 Engine"),
-    ], icon="🌸")
-    sec_modules = section("ACTIVE MODULES", [
-        ("Security", "Auto-Raid, CAPTCHA, 34 Locks, Warns, Anti-Flood"),
-        ("Combat & RPG", "Turn-Based Duels, Raid Bosses, 15h Shop, Lineage"),
-        ("Intelligence", "AniList GraphQL, Media Vision Scanner, Ruka AI"),
-    ], icon="⚡")
     return (
-        f"{hdr}\n"
-        f"Kon'nichiwa, <b>{html.escape(full_name)}</b>! 💓\n\n"
-        f"{sec_info}\n\n"
-        f"{sec_modules}\n\n"
-        f"📖 Tap <b>Command Guide</b> below or type <code>/help</code> to begin!"
+        f"🌸 <b>Kon'nichiwa, {html.escape(full_name)}!</b> 💓\n\n"
+        f"I'm <b>Ruka Sarashina</b> — your all-in-one Group Defense &amp; Anime Companion.\n\n"
+        f"• <b>Security:</b> Auto-Raid, CAPTCHA, 34 Locks, Warns, Anti-Flood\n"
+        f"• <b>RPG &amp; Social:</b> Duels, Raid Bosses, 15h Shop, Family Tree\n"
+        f"• <b>AI &amp; Anime:</b> Ruka AI, /imagine, AniList Sync, /search\n\n"
+        f"📖 Tap <b>Command Guide</b> below or type <code>/help</code>!"
     )
 
 
@@ -152,15 +144,31 @@ async def start_cmd(message: Message):
             )
         return await message.reply("💢 Couldn't verify that AniList link—try <code>/setanilist &lt;username&gt;</code>.", parse_mode="HTML")
 
-    photo = PHOTO_CACHE.get("ruka_main", RUKA_PIC)
-    sent = await message.reply_photo(
-        photo=photo,
-        caption=_pm_start_caption(user.full_name),
-        reply_markup=get_pm_start_buttons(me.username),
-        parse_mode="HTML",
-    )
-    if "ruka_main" not in PHOTO_CACHE and sent.photo:
-        PHOTO_CACHE["ruka_main"] = sent.photo[-1].file_id
+    if "ruka_rect" in PHOTO_CACHE:
+        await message.reply_photo(
+            photo=PHOTO_CACHE["ruka_rect"],
+            caption=_pm_start_caption(user.full_name),
+            reply_markup=get_pm_start_buttons(me.username),
+            parse_mode="HTML",
+        )
+    else:
+        ruka_bytes = None
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(RUKA_PIC, timeout=8) as r:
+                    if r.status == 200:
+                        ruka_bytes = BytesIO(await r.read())
+        except Exception:
+            pass
+        banner = generate_start_banner(ruka_bytes)
+        sent = await message.reply_photo(
+            photo=BufferedInputFile(banner.getvalue(), filename="ruka_start.jpg"),
+            caption=_pm_start_caption(user.full_name),
+            reply_markup=get_pm_start_buttons(me.username),
+            parse_mode="HTML",
+        )
+        if sent.photo:
+            PHOTO_CACHE["ruka_rect"] = sent.photo[-1].file_id
 
 
 @router.message(Command("help", prefix="/!"))
@@ -178,7 +186,7 @@ async def help_cmd(message: Message):
 @router.message(Command("dev", prefix="/!"))
 async def dev_help_cmd(message: Message):
     if not message.from_user or not await _is_staff(message.from_user.id):
-        return await message.reply("💢 You are not allowed to use this command.", parse_mode="HTML")
+        return
     await message.reply(
         "👑 <b>Staff Hierarchy &amp; Command Center</b>\n\n"
         "<b>1. Role Tiers:</b>\n"
