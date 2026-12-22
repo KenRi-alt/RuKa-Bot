@@ -29,11 +29,8 @@ async def _is_staff(uid: int) -> bool:
 def _pm_start_caption(full_name: str) -> str:
     return (
         f"🌸 <b>Kon'nichiwa, {html.escape(full_name)}!</b> 💓\n\n"
-        f"I'm <b>Ruka Sarashina</b> — your all-in-one Group Defense &amp; Anime Companion.\n\n"
-        f"• <b>Security:</b> Auto-Raid, CAPTCHA, 34 Locks, Warns, Anti-Flood\n"
-        f"• <b>RPG &amp; Social:</b> Duels, Raid Bosses, 15h Shop, Family Tree\n"
-        f"• <b>AI &amp; Anime:</b> Ruka AI, /imagine, AniList Sync, /search\n\n"
-        f"📖 Tap <b>Command Guide</b> below or type <code>/help</code>!"
+        f"I'm <b>Ruka Sarashina</b> — here to keep your groups safe, lively, and fun!\n\n"
+        f"Add me to your group or tap <b>Command Guide</b> below to explore everything I can do~ ✨"
     )
 
 
@@ -79,6 +76,29 @@ def get_help_buttons() -> InlineKeyboardMarkup:
         ],
         [InlineKeyboardButton(text="❌ Close Menu", callback_data="help_close", style="danger")],
     ])
+
+
+async def _fetch_ruka_avatar(bot, bot_id: int) -> BytesIO | None:
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0"}) as s:
+            async with s.get(RUKA_PIC, timeout=aiohttp.ClientTimeout(total=8)) as r:
+                if r.status == 200:
+                    raw = await r.read()
+                    if len(raw) > 2000:
+                        return BytesIO(raw)
+    except Exception:
+        pass
+    try:
+        ph = await bot.get_user_profile_photos(bot_id, limit=1)
+        if ph.total_count > 0:
+            f = await bot.get_file(ph.photos[0][-1].file_id)
+            buf = BytesIO()
+            await bot.download_file(f.file_path, buf)
+            buf.seek(0)
+            return buf
+    except Exception:
+        pass
+    return None
 
 
 @router.message(CommandStart())
@@ -152,14 +172,7 @@ async def start_cmd(message: Message):
             parse_mode="HTML",
         )
     else:
-        ruka_bytes = None
-        try:
-            async with aiohttp.ClientSession() as s:
-                async with s.get(RUKA_PIC, timeout=8) as r:
-                    if r.status == 200:
-                        ruka_bytes = BytesIO(await r.read())
-        except Exception:
-            pass
+        ruka_bytes = await _fetch_ruka_avatar(message.bot, me.id)
         banner = generate_start_banner(ruka_bytes)
         sent = await message.reply_photo(
             photo=BufferedInputFile(banner.getvalue(), filename="ruka_start.jpg"),
@@ -167,7 +180,7 @@ async def start_cmd(message: Message):
             reply_markup=get_pm_start_buttons(me.username),
             parse_mode="HTML",
         )
-        if sent.photo:
+        if sent.photo and ruka_bytes is not None:
             PHOTO_CACHE["ruka_rect"] = sent.photo[-1].file_id
 
 
