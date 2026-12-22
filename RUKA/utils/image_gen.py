@@ -551,3 +551,31 @@ def generate_shop_banner(gems: int, items: list[dict], rem_str: str, ruka_bytes:
         y += 144
 
     return _export(bg, "shop.jpg")
+
+
+# ==============================================================================
+# 6. WIDE RECTANGULAR /start BANNER (1080x500)
+# ==============================================================================
+def generate_start_banner(ruka_bytes: BytesIO | None = None) -> BytesIO:
+    bw, bh = 1080, 500
+    pink, cyan = (255, 79, 163), (76, 230, 255)
+    bg = _get_bg_base().resize((bw, bh), Image.Resampling.LANCZOS)
+    bg.alpha_composite(Image.new("RGBA", (bw, bh), (14, 12, 32, 175)))
+    _add_glow_orb(bg, 220, 250, 220, pink, alpha=95)
+    _add_glow_orb(bg, 860, 250, 220, cyan, alpha=85)
+
+    _glass(bg, (16, 16, bw - 16, bh - 16), radius=24, fill=(12, 14, 30, 165), border=(*pink, 220), width=3, glow=pink, sheen=True)
+
+    rp = _circle_pfp(ruka_bytes, size=290, ring1=pink, ring2=cyan, initial="R")
+    bg.paste(rp, (215 - rp.width // 2, (bh // 2) - rp.height // 2), rp)
+
+    d = ImageDraw.Draw(bg)
+    _draw_sparkle(d, 420, 130, 14, (*pink, 255))
+    _text(d, (448, 130), "RUKA SARASHINA", font=_font(50), fill=(255, 255, 255, 255))
+    _text(d, (448, 192), "Group Defense  •  Anime RPG  •  AI Companion", font=_font(24), fill=(195, 225, 255, 240))
+    _pill(bg, (448, 242, 745, 294), "ENTERPRISE v2.5", _font(22), bg=(46, 22, 58, 240), border=(*pink, 225), text_col=(255, 205, 232, 255))
+    _pill(bg, (765, 242, 1020, 294), "LIVE ONLINE", _font(22), bg=(20, 44, 58, 240), border=(*cyan, 225), text_col=(*cyan, 255))
+    d = ImageDraw.Draw(bg)
+    _text(d, (448, 355), "Tap Command Guide below or type /help to begin!", font=_font(22), fill=(255, 210, 235, 230))
+
+    return _export(bg, "start_banner.jpg")
