@@ -186,6 +186,8 @@ async def _resolve_uid_arg(message: Message) -> tuple[int | None, str]:
 
 
 async def _resolve_name(bot, uid: int) -> str:
+    if db_name := await db.get_user_display_name(uid):
+        return db_name
     try:
         ch = await bot.get_chat(uid)
         return ch.full_name or ch.first_name or str(uid)
@@ -204,8 +206,6 @@ async def _send_long(message: Message, text: str, filename: str = "output.txt"):
 
 
 async def _run_netcheck(bot) -> list[tuple[str, str, int | None]]:
-    results = []
-
     async def _tg():
         t0 = time.time()
         try:
