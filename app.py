@@ -28,7 +28,7 @@ _QUALITY_PRESETS = {
     "360p": (640, 352, 24),
     "480p": (832, 480, 30),
     "720p": (1280, 704, 36),
-    "1080p": (1280, 704, 40),  # Renders native 720p then upscales cleanly to 1080p
+    "1080p": (1280, 704, 40),
 }
 
 
@@ -85,7 +85,11 @@ def generate_video_local(prompt: str, quality: str = "480p", image_path: str | N
     if quality == "1080p":
         up = []
         for fr in frames:
-            pil = fr if isinstance(fr, Image.Image) else Image.fromarray((np.clip(fr, 0, 1) * 255).astype("uint8") if getattr(fr, "dtype", None) != np.uint8 else fr)
+            if isinstance(fr, Image.Image):
+                pil = fr
+            else:
+                arr = (np.clip(fr, 0, 1) * 255).astype("uint8") if getattr(fr, "dtype", None) != np.uint8 else fr
+                pil = Image.fromarray(arr)
             up.append(pil.resize((1920, 1080), Image.Resampling.LANCZOS))
         frames = up
 
@@ -114,7 +118,7 @@ threading.Thread(target=_run_ruka, daemon=True).start()
 with gr.Blocks(title="Ruka Sarashina") as demo:
     gr.Markdown("# 🌸 Ruka Sarashina\nTelegram bot & Wan 2.2 TI2V (5B) Video Engine are online!")
     with gr.Row():
-        p_in = gr.Textbox(label="Prompt", placeholder="An orange-furred cat dancing joyfully on a sunny street...")
+        p_in = gr.Textbox(label="Prompt", placeholder="A samurai dancing on ice, cinematic lighting...")
         q_in = gr.Dropdown(["360p", "480p", "720p", "1080p"], value="480p", label="Quality")
         v_out = gr.Video(label="Generated Clip")
     gr.Button("🎬 Generate").click(fn=generate_video_local, inputs=[p_in, q_in], outputs=v_out)
