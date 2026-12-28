@@ -4,6 +4,7 @@ import time
 import html
 import base64
 import builtins
+import tempfile
 import asyncio
 import urllib.parse
 from io import BytesIO
@@ -12,6 +13,7 @@ from collections import OrderedDict
 import aiohttp
 from aiogram import Router, F
 from aiogram.filters import Command
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.types import Message, CallbackQuery, BufferedInputFile, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -60,6 +62,8 @@ _BOT_ID: int | None = None
 _HTTP: aiohttp.ClientSession | None = None
 _VID_LOCK = asyncio.Lock()
 _VID_CD: dict[int, float] = {}
+_VID_QUAL: dict[int, str] = {}
+_VID_JOBS: dict[str, dict] = {}
 
 
 async def _session() -> aiohttp.ClientSession:
@@ -315,7 +319,7 @@ async def transcribe_cmd(message: Message):
 
 
 # ==============================================================================
-# 3. /imagine & LOCAL /vid (Wan 2.1 T2V 1.3B + Prompt Extender)
+# 3. /imagine, /edit (Photo Edit), & LOCAL /vid (Wan 2.2 TI2V 5B + Quality UI)
 # ==============================================================================
 async def _generate_image_bytes(prompt: str, wait_msg: Message | None = None) -> tuple[bytes | None, str]:
     s = await _session()
@@ -339,8 +343,6 @@ async def _generate_image_bytes(prompt: str, wait_msg: Message | None = None) ->
                         b64 = (j.get("result") or j).get("image")
                         if b64:
                             return base64.b64decode(b64), label
-                    else:
-                        LOGGER.warning(f"[IMAGINE] Cloudflare {model} HTTP {r.status}")
             except Exception as e:
                 LOGGER.warning(f"[IMAGINE] Cloudflare {model}: {e}")
 
@@ -357,68 +359,6 @@ async def _generate_image_bytes(prompt: str, wait_msg: Message | None = None) ->
         except Exception as e:
             LOGGER.warning(f"[IMAGINE] Pollinations: {e}")
 
-    try:
-        top_models = ["Deliberate", "DreamShaper", "stable_diffusion"]
-        try:
-            async with s.get("https://aihorde.net/api/v2/status/models?type=image", timeout=aiohttp.ClientTimeout(total=5)) as mr:
-                if mr.status == 200:
-                    mlist = await mr.json()
-                    fast = sorted(
-                        [m for m in mlist if m.get("count", 0) >= 2 and "flux" not in m.get("name", "").lower()],
-                        key=lambda m: m.get("eta", 999),
-                    )
-                    if fast:
-                        top_models = [m["name"] for m in fast[:3]]
-        except Exception:
-            pass
-
-        h_hdr = {"apikey": "0000000000", "Content-Type": "application/json", "Client-Agent": "RukaBot:2.0:tg"}
-        payload = {
-            "prompt": prompt,
-            "params": {"width": 512, "height": 512, "steps": 18, "n": 1, "sampler_name": "k_euler_a"},
-            "models": top_models,
-            "nsfw": False,
-            "r2": True,
-        }
-        async with s.post("https://aihorde.net/api/v2/generate/async", headers=h_hdr, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as r:
-            if r.status not in (200, 202):
-                return None, ""
-            job_id = (await r.json()).get("id")
-        if not job_id:
-            return None, ""
-
-        for step in range(40):
-            await asyncio.sleep(3.0)
-            async with s.get(f"https://aihorde.net/api/v2/generate/check/{job_id}", timeout=aiohttp.ClientTimeout(total=10)) as ck:
-                if ck.status != 200:
-                    continue
-                cd = await ck.json()
-                if cd.get("done"):
-                    break
-                if cd.get("is_possible") is False:
-                    return None, ""
-                if wait_msg and step % 4 == 2:
-                    try:
-                        await wait_msg.edit_text(
-                            f"🎨 <i>Painting via AI Horde... (Queue: <code>#{cd.get('queue_position', '?')}</code> • Est: <code>{cd.get('wait_time', '?')}s</code>)</i>",
-                            parse_mode="HTML",
-                        )
-                    except Exception:
-                        pass
-
-        async with s.get(f"https://aihorde.net/api/v2/generate/status/{job_id}", timeout=aiohttp.ClientTimeout(total=12)) as st:
-            if st.status == 200:
-                gens = (await st.json()).get("generations") or []
-                if gens and gens[0].get("img"):
-                    img_url = gens[0]["img"]
-                    if img_url.startswith("http"):
-                        async with s.get(img_url, timeout=aiohttp.ClientTimeout(total=20)) as ir:
-                            if ir.status == 200:
-                                return await ir.read(), gens[0].get("model") or "AI Horde"
-                    else:
-                        return base64.b64decode(img_url), gens[0].get("model") or "AI Horde"
-    except Exception as e:
-        LOGGER.warning(f"[IMAGINE] AI Horde: {e}")
     return None, ""
 
 
@@ -434,10 +374,8 @@ async def imagine_cmd(message: Message):
 
     img_bytes, engine = await _generate_image_bytes(prompt, wait_msg=wait)
     if img_bytes:
-        try:
-            await wait.delete()
-        except Exception:
-            pass
+        try: await wait.delete()
+        except Exception: pass
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="🗑️ Delete", callback_data=f"ai_del_{message.from_user.id}", style="danger")
         ]])
@@ -447,44 +385,132 @@ async def imagine_cmd(message: Message):
             reply_markup=kb,
             parse_mode="HTML",
         )
+    await wait.edit_text("💢 Image generation failed or timed out!", parse_mode="HTML")
 
-    await wait.edit_text("💢 Public image queue is overloaded or timed out!", parse_mode="HTML")
+
+@router.message(Command("edit", "imgedit", prefix="/!"))
+async def edit_photo_cmd(message: Message):
+    r = message.reply_to_message
+    fid = r.photo[-1].file_id if (r and r.photo) else (r.document.file_id if (r and r.document and (r.document.mime_type or "").startswith("image/")) else None)
+    p = message.text.split(None, 1)
+    if not fid or len(p) < 2:
+        return await message.reply("🖼️ Reply to a <b>photo</b> with <code>/edit &lt;what to change&gt;</code>!", parse_mode="HTML")
+
+    prompt = p[1].strip()[:350]
+    wait = await message.reply("✨ <i>Editing photo...</i>", parse_mode="HTML")
+    try:
+        f = await message.bot.get_file(fid)
+        buf = BytesIO()
+        await message.bot.download_file(f.file_path, buf)
+        s = await _session()
+        form = aiohttp.FormData()
+        form.add_field("files[]", buf.getvalue(), filename="edit.jpg", content_type="image/jpeg")
+        temp_url = None
+        async with s.post("https://uguu.se/upload", data=form, timeout=aiohttp.ClientTimeout(total=10)) as ur:
+            if ur.status == 200:
+                files = (await ur.json()).get("files") or []
+                if files:
+                    temp_url = files[0].get("url")
+        if not temp_url:
+            return await wait.edit_text("💢 Couldn't upload photo for editing!", parse_mode="HTML")
+
+        enc_p = urllib.parse.quote(prompt)
+        enc_u = urllib.parse.quote(temp_url, safe="")
+        hdr = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
+        url = f"https://gen.pollinations.ai/image/{enc_p}?model=kontext&image={enc_u}&nologo=true"
+        async with s.get(url, headers=hdr, timeout=aiohttp.ClientTimeout(total=45)) as ir:
+            if ir.status == 200 and ir.headers.get("Content-Type", "").startswith("image/"):
+                raw = await ir.read()
+                try: await wait.delete()
+                except Exception: pass
+                kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="🗑️ Delete", callback_data=f"ai_del_{message.from_user.id}", style="danger")
+                ]])
+                return await message.reply_photo(
+                    BufferedInputFile(raw, filename="ruka_edit.jpg"),
+                    caption=f"✨ <b>Edited Photo</b>\n<code>{html.escape(prompt)}</code>",
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+        await wait.edit_text("💢 Photo editor didn't respond—try again!", parse_mode="HTML")
+    except Exception as e:
+        await wait.edit_text(f"💢 Edit failed: <code>{html.escape(str(e)[:180])}</code>", parse_mode="HTML")
 
 
-async def _extend_video_prompt(raw_prompt: str) -> str:
-    """Expands short user prompt into a rich, motion-focused Wan 2.1 prompt."""
+async def _extend_video_prompt(raw_prompt: str, is_i2v: bool = False) -> str:
     if not GROQ_API_KEY:
         return raw_prompt
     try:
         s = await _session()
+        sys_p = (
+            "Rewrite the user's video prompt into ONE clear, natural English sentence (under 55 words) for AI video generation. "
+            "CRITICAL: Stay 100% faithful to the user's exact words—do NOT invent new objects or misinterpret adjectives "
+            "(for example, 'an orange cat' means orange-colored fur, NOT an orange fruit). "
+            + ("Focus only on smooth natural motion, facial expression, and camera movement for the provided image." if is_i2v else "Describe the exact subject, smooth natural motion, crisp anatomy/eyes, camera angle, and lighting.")
+        )
         async with s.post(
             GROQ_URL,
             headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
             json={
                 "model": GROQ_MODELS[0],
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Rewrite the user's text-to-video prompt into ONE vivid, cinematic English sentence "
-                            "(under 60 words) describing subject appearance, smooth motion, camera movement, and lighting. "
-                            "Output ONLY the expanded prompt, no quotes or markdown."
-                        ),
-                    },
-                    {"role": "user", "content": raw_prompt},
-                ],
-                "temperature": 0.6,
-                "max_completion_tokens": 110,
+                "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": raw_prompt}],
+                "temperature": 0.4,
+                "max_completion_tokens": 100,
             },
-            timeout=aiohttp.ClientTimeout(total=10),
+            timeout=aiohttp.ClientTimeout(total=8),
         ) as resp:
             if resp.status == 200:
                 out = re.sub(r"<think>.*?</think>", "", ((await resp.json())["choices"][0]["message"].get("content") or ""), flags=re.S).strip()
-                if len(out) > 15:
-                    return out[:450]
+                if len(out) > 12:
+                    return out[:420]
     except Exception:
         pass
     return raw_prompt
+
+
+def _vid_kb(uid: int, jid: str, active_q: str) -> InlineKeyboardMarkup:
+    qs = ["360p", "480p", "720p", "1080p"]
+    row = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if q == active_q else ''}{q}",
+            callback_data=f"vidq_{jid}_{q}",
+            style="success" if q == active_q else "primary",
+        )
+        for q in qs
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        row,
+        [InlineKeyboardButton(text="🗑️ Delete", callback_data=f"ai_del_{uid}", style="danger")],
+    ])
+
+
+async def _render_and_send_vid(target_msg: Message, uid: int, jid: str, quality: str):
+    vid_fn = getattr(builtins, "RUKA_GENERATE_VIDEO", None)
+    job = _VID_JOBS.get(jid)
+    if not vid_fn or not job:
+        return
+    async with _VID_LOCK:
+        out_path = None
+        try:
+            await target_msg.bot.send_chat_action(target_msg.chat.id, "upload_video")
+            out_path = await asyncio.to_thread(vid_fn, job["expanded"], quality, job.get("img_path"))
+            try: await target_msg.delete()
+            except Exception: pass
+            mode_lbl = "I2V" if job.get("img_path") else "T2V"
+            await target_msg.answer_video(
+                FSInputFile(out_path, filename=f"ruka_{quality}.mp4"),
+                caption=f"🎬 <b>Wan 2.2 ({mode_lbl} • {quality} • 5s)</b>\n<code>{html.escape(job['raw'])}</code>",
+                reply_markup=_vid_kb(uid, jid, quality),
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            LOGGER.error(f"[VID] {e}")
+            try: await target_msg.edit_text(f"💢 Video render failed: <code>{html.escape(str(e)[:200])}</code>", parse_mode="HTML")
+            except Exception: pass
+        finally:
+            if out_path and os.path.exists(out_path):
+                try: os.remove(out_path)
+                except Exception: pass
 
 
 @router.message(Command("vid", "video", prefix="/!"))
@@ -494,47 +520,65 @@ async def vid_cmd(message: Message):
         return await message.reply("🎬 Local video engine is only active when launched via <code>app.py</code> (ZeroGPU)!", parse_mode="HTML")
 
     p = message.text.split(None, 1)
-    if len(p) < 2:
-        return await message.answer("🎬 Example: <code>/vid anime girl walking under neon cherry blossoms</code>", parse_mode="HTML")
+    r = message.reply_to_message
+    fid = r.photo[-1].file_id if (r and r.photo) else None
+    if len(p) < 2 and not fid:
+        return await message.answer(
+            "🎬 <b>Wan 2.2 Video Generator</b>\n\n"
+            "• <code>/vid an orange-furred cat dancing on a street</code>\n"
+            "• Reply to any <b>photo</b> with <code>/vid smooth camera zoom, hair blowing in wind</code>",
+            parse_mode="HTML",
+        )
 
     uid, now = message.from_user.id, time.time()
-    if now - _VID_CD.get(uid, 0) < 60:
-        return await message.reply(f"⏳ Video cooldown: wait <code>{int(60 - (now - _VID_CD[uid]))}s</code>!", parse_mode="HTML")
+    if now - _VID_CD.get(uid, 0) < 45:
+        return await message.reply(f"⏳ Video cooldown: wait <code>{int(45 - (now - _VID_CD[uid]))}s</code>!", parse_mode="HTML")
     if _VID_LOCK.locked():
         return await message.reply("⏳ Another video is currently rendering on GPU—try again in a moment!", parse_mode="HTML")
 
-    raw_prompt = p[1].strip()[:300]
+    raw_prompt = p[1].strip()[:300] if len(p) > 1 else "smooth cinematic natural motion"
+    quality = _VID_QUAL.get(uid, "480p")
     _VID_CD[uid] = now
-    wait = await message.reply("🎬 <i>Enhancing prompt &amp; rendering on Wan 2.1 (1.3B)... (~45s)</i>", parse_mode="HTML")
+    wait = await message.reply(f"🎬 <i>Rendering 5s clip on Wan 2.2 (5B • {quality})...</i>", parse_mode="HTML")
 
-    async with _VID_LOCK:
-        expanded = await _extend_video_prompt(raw_prompt)
-        out_path = None
+    img_path = None
+    if fid:
         try:
-            await message.bot.send_chat_action(message.chat.id, "upload_video")
-            out_path = await asyncio.to_thread(vid_fn, expanded)
-            try:
-                await wait.delete()
-            except Exception:
-                pass
-            kb = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="🗑️ Delete", callback_data=f"ai_del_{uid}", style="danger")
-            ]])
-            await message.reply_video(
-                FSInputFile(out_path, filename="ruka_wan21.mp4"),
-                caption=f"🎬 <b>Wan 2.1 T2V (1.3B)</b>\n<code>{html.escape(raw_prompt)}</code>",
-                reply_markup=kb,
-                parse_mode="HTML",
-            )
-        except Exception as e:
-            LOGGER.error(f"[VID] {e}")
-            await wait.edit_text(f"💢 Video render failed: <code>{html.escape(str(e)[:200])}</code>", parse_mode="HTML")
-        finally:
-            if out_path and os.path.exists(out_path):
-                try:
-                    os.remove(out_path)
-                except Exception:
-                    pass
+            f = await message.bot.get_file(fid)
+            fd, img_path = tempfile.mkstemp(suffix=".jpg", prefix="ruka_i2v_")
+            os.close(fd)
+            await message.bot.download_file(f.file_path, img_path)
+        except Exception:
+            img_path = None
+
+    expanded = await _extend_video_prompt(raw_prompt, is_i2v=bool(img_path))
+    jid = str(message.message_id)
+    _VID_JOBS[jid] = {"uid": uid, "raw": raw_prompt, "expanded": expanded, "img_path": img_path}
+    if len(_VID_JOBS) > 40:
+        old_k = next(iter(_VID_JOBS))
+        old_j = _VID_JOBS.pop(old_k, {})
+        if old_j.get("img_path") and os.path.exists(old_j["img_path"]):
+            try: os.remove(old_j["img_path"])
+            except Exception: pass
+
+    await _render_and_send_vid(wait, uid, jid, quality)
+
+
+@router.callback_query(F.data.startswith("vidq_"))
+async def vid_quality_cb(query: CallbackQuery):
+    _, jid, quality = query.data.split("_", 2)
+    job = _VID_JOBS.get(jid)
+    if not job:
+        return await query.answer("⌛ Video job expired—run /vid again!", show_alert=True)
+    if query.from_user.id != job["uid"]:
+        return await query.answer("❌ Not your video!", show_alert=True)
+    if _VID_LOCK.locked():
+        return await query.answer("⏳ GPU busy—wait a moment!", show_alert=True)
+
+    _VID_QUAL[query.from_user.id] = quality
+    await query.answer(f"🎬 Re-rendering in {quality}...")
+    wait = await query.message.reply(f"🎬 <i>Re-rendering in <b>{quality}</b> on Wan 2.2 (5B)...</i>", parse_mode="HTML")
+    await _render_and_send_vid(wait, query.from_user.id, jid, quality)
 
 
 @router.callback_query(F.data.startswith("ai_del_"))
