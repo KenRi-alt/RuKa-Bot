@@ -5,6 +5,7 @@ import builtins
 import tempfile
 import threading
 import traceback
+import subprocess
 import gradio as gr
 from PIL import Image
 
@@ -26,9 +27,9 @@ _NEG_PROMPT = (
 )
 _QUALITY_PRESETS = {
     "360p": (640, 352, 24),
-    "480p": (832, 480, 30),
-    "720p": (1280, 704, 36),
-    "1080p": (1280, 704, 40),
+    "480p": (832, 480, 28),
+    "720p": (1280, 704, 34),
+    "1080p": (1280, 704, 36),
 }
 
 
@@ -38,8 +39,36 @@ def _gpu_decorator(fn):
     return fn
 
 
+def _concat_mp4s(parts: list[str]) -> str:
+    import imageio_ffmpeg
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    fd_l, list_path = tempfile.mkstemp(suffix=".txt", prefix="ruka_list_")
+    os.close(fd_l)
+    fd_o, out_path = tempfile.mkstemp(suffix=".mp4", prefix="ruka_vid_")
+    os.close(fd_o)
+    try:
+        with open(list_path, "w", encoding="utf-8") as f:
+            for p in parts:
+                safe_p = p.replace("'", "'\\''")
+                f.write(f"file '{safe_p}'\n")
+        subprocess.run(
+            [ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", out_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return out_path
+    finally:
+        if os.path.exists(list_path):
+            try:
+                os.remove(list_path)
+            except Exception:
+                pass
+
+
 @_gpu_decorator
-def generate_video_local(prompt: str, quality: str = "480p", image_path: str | None = None) -> str:
+def generate_video_local(prompt: str, quality: str = "480p", image_path: str | None = None, duration: int = 5) -> str:
     global _WAN_T2V, _WAN_I2V
     import torch
     import numpy as np
@@ -55,48 +84,82 @@ def generate_video_local(prompt: str, quality: str = "480p", image_path: str | N
         _WAN_T2V = pipe
         _WAN_I2V = WanImageToVideoPipeline(**pipe.components)
 
-    w, h, steps = _QUALITY_PRESETS.get(quality, _QUALITY_PRESETS["480p"])
+    w, h, base_steps = _QUALITY_PRESETS.get(quality, _QUALITY_PRESETS["480p"])
+    chunks = max(1, min(3, int(duration) // 5))
+    steps = min(base_steps, 22 if chunks == 3 else (26 if chunks == 2 else base_steps))
 
-    if image_path and os.path.exists(image_path):
-        _WAN_I2V.to("cuda")
-        img = load_image(image_path).convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
-        frames = _WAN_I2V(
-            image=img,
-            prompt=prompt,
-            negative_prompt=_NEG_PROMPT,
-            height=h,
-            width=w,
-            num_frames=81,
-            num_inference_steps=steps,
-            guidance_scale=5.0,
-        ).frames[0]
-    else:
-        _WAN_T2V.to("cuda")
-        frames = _WAN_T2V(
-            prompt=prompt,
-            negative_prompt=_NEG_PROMPT,
-            height=h,
-            width=w,
-            num_frames=81,
-            num_inference_steps=steps,
-            guidance_scale=5.0,
-        ).frames[0]
+    mp4_parts: list[str] = []
+    temp_imgs: list[str] = []
+    cur_img_path = image_path
 
-    if quality == "1080p":
-        up = []
-        for fr in frames:
-            if isinstance(fr, Image.Image):
-                pil = fr
+    try:
+        for _ in range(chunks):
+            if cur_img_path and os.path.exists(cur_img_path):
+                _WAN_I2V.to("cuda")
+                img = load_image(cur_img_path).convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
+                frames = _WAN_I2V(
+                    image=img,
+                    prompt=prompt,
+                    negative_prompt=_NEG_PROMPT,
+                    height=h,
+                    width=w,
+                    num_frames=81,
+                    num_inference_steps=steps,
+                    guidance_scale=5.0,
+                ).frames[0]
             else:
-                arr = (np.clip(fr, 0, 1) * 255).astype("uint8") if getattr(fr, "dtype", None) != np.uint8 else fr
-                pil = Image.fromarray(arr)
-            up.append(pil.resize((1920, 1080), Image.Resampling.LANCZOS))
-        frames = up
+                _WAN_T2V.to("cuda")
+                frames = _WAN_T2V(
+                    prompt=prompt,
+                    negative_prompt=_NEG_PROMPT,
+                    height=h,
+                    width=w,
+                    num_frames=81,
+                    num_inference_steps=steps,
+                    guidance_scale=5.0,
+                ).frames[0]
 
-    fd, out_path = tempfile.mkstemp(suffix=".mp4", prefix="ruka_vid_")
-    os.close(fd)
-    export_to_video(frames, out_path, fps=16)
-    return out_path
+            pil_frames = []
+            for fr in frames:
+                if isinstance(fr, Image.Image):
+                    pil = fr
+                else:
+                    arr = (np.clip(fr, 0, 1) * 255).astype("uint8") if getattr(fr, "dtype", None) != np.uint8 else fr
+                    pil = Image.fromarray(arr)
+                if quality == "1080p":
+                    pil = pil.resize((1920, 1080), Image.Resampling.LANCZOS)
+                pil_frames.append(pil)
+
+            fd_v, mp4_p = tempfile.mkstemp(suffix=".mp4", prefix="ruka_chunk_")
+            os.close(fd_v)
+            export_to_video(pil_frames, mp4_p, fps=16)
+            mp4_parts.append(mp4_p)
+
+            if chunks > 1:
+                fd_i, last_png = tempfile.mkstemp(suffix=".png", prefix="ruka_last_")
+                os.close(fd_i)
+                pil_frames[-1].save(last_png, format="PNG")
+                temp_imgs.append(last_png)
+                cur_img_path = last_png
+
+        if len(mp4_parts) == 1:
+            return mp4_parts[0]
+
+        merged = _concat_mp4s(mp4_parts)
+        for p in mp4_parts:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        return merged
+    finally:
+        for img_p in temp_imgs:
+            if os.path.exists(img_p):
+                try:
+                    os.remove(img_p)
+                except Exception:
+                    pass
 
 
 builtins.RUKA_GENERATE_VIDEO = generate_video_local
@@ -120,7 +183,8 @@ with gr.Blocks(title="Ruka Sarashina") as demo:
     with gr.Row():
         p_in = gr.Textbox(label="Prompt", placeholder="A samurai dancing on ice, cinematic lighting...")
         q_in = gr.Dropdown(["360p", "480p", "720p", "1080p"], value="480p", label="Quality")
+        d_in = gr.Dropdown([5, 10, 15], value=5, label="Duration (sec)")
         v_out = gr.Video(label="Generated Clip")
-    gr.Button("🎬 Generate").click(fn=generate_video_local, inputs=[p_in, q_in], outputs=v_out)
+    gr.Button("🎬 Generate").click(fn=generate_video_local, inputs=[p_in, q_in, gr.State(None), d_in], outputs=v_out)
 
 demo.launch(server_name="0.0.0.0", server_port=7860, ssr_mode=False)
