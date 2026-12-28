@@ -5,3 +5,10 @@ groq==0.4.2
 python-dotenv==1.0.1
 aiohttp==3.9.5
 telethon==1.46.0
+torch
+diffusers>=0.33.0
+transformers
+accelerate
+ftfy
+sentencepiece
+imageio[ffmpeg]
