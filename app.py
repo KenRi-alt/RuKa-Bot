@@ -1,4 +1,5 @@
 import os
+import gc
 import time
 import runpy
 import builtins
@@ -26,16 +27,16 @@ _NEG_PROMPT = (
     "disfigured, misshapen limbs, fused fingers, still picture, messy background, walking backwards"
 )
 _QUALITY_PRESETS = {
-    "360p": (640, 352, 24),
-    "480p": (832, 480, 28),
-    "720p": (1280, 704, 34),
-    "1080p": (1280, 704, 36),
+    "360p": (640, 352, 20),
+    "480p": (832, 480, 24),
+    "720p": (1280, 704, 28),
+    "1080p": (1280, 704, 30),
 }
 
 
 def _gpu_decorator(fn):
     if HAS_SPACES:
-        return spaces.GPU(duration=180)(fn)
+        return spaces.GPU(duration=120)(fn)
     return fn
 
 
@@ -70,62 +71,62 @@ def _concat_mp4s(parts: list[str]) -> str:
 @_gpu_decorator
 def generate_video_local(prompt: str, quality: str = "480p", image_path: str | None = None, duration: int = 5) -> str:
     global _WAN_T2V, _WAN_I2V
-    import torch
-    import numpy as np
-    from diffusers import AutoencoderKLWan, WanPipeline, WanImageToVideoPipeline
-    from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
-    from diffusers.utils import export_to_video, load_image
-
-    model_id = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
-    if _WAN_T2V is None:
-        vae = AutoencoderKLWan.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32)
-        pipe = WanPipeline.from_pretrained(model_id, vae=vae, torch_dtype=torch.bfloat16)
-        pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift=3.0)
-        _WAN_T2V = pipe
-        _WAN_I2V = WanImageToVideoPipeline(**pipe.components)
-
-    w, h, base_steps = _QUALITY_PRESETS.get(quality, _QUALITY_PRESETS["480p"])
-    chunks = max(1, min(3, int(duration) // 5))
-    steps = min(base_steps, 22 if chunks == 3 else (26 if chunks == 2 else base_steps))
-
-    mp4_parts: list[str] = []
     temp_imgs: list[str] = []
-    cur_img_path = image_path
-
+    mp4_parts: list[str] = []
     try:
+        import torch
+        import numpy as np
+        from diffusers import AutoencoderKLWan, WanPipeline, WanImageToVideoPipeline
+        from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
+        from diffusers.utils import export_to_video, load_image
+
+        model_id = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+        if _WAN_T2V is None:
+            vae = AutoencoderKLWan.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32)
+            pipe = WanPipeline.from_pretrained(model_id, vae=vae, torch_dtype=torch.bfloat16)
+            pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift=3.0)
+            _WAN_T2V = pipe
+            _WAN_I2V = WanImageToVideoPipeline(**pipe.components)
+
+        w, h, base_steps = _QUALITY_PRESETS.get(quality, _QUALITY_PRESETS["480p"])
+        chunks = max(1, min(3, int(duration) // 5))
+        steps = min(base_steps, 18 if chunks == 3 else (22 if chunks == 2 else base_steps))
+        cur_img_path = image_path
+
         for _ in range(chunks):
-            if cur_img_path and os.path.exists(cur_img_path):
-                _WAN_I2V.to("cuda")
-                img = load_image(cur_img_path).convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
-                frames = _WAN_I2V(
-                    image=img,
-                    prompt=prompt,
-                    negative_prompt=_NEG_PROMPT,
-                    height=h,
-                    width=w,
-                    num_frames=81,
-                    num_inference_steps=steps,
-                    guidance_scale=5.0,
-                ).frames[0]
-            else:
-                _WAN_T2V.to("cuda")
-                frames = _WAN_T2V(
-                    prompt=prompt,
-                    negative_prompt=_NEG_PROMPT,
-                    height=h,
-                    width=w,
-                    num_frames=81,
-                    num_inference_steps=steps,
-                    guidance_scale=5.0,
-                ).frames[0]
+            with torch.inference_mode():
+                if cur_img_path and os.path.exists(cur_img_path):
+                    _WAN_I2V.to("cuda")
+                    img = load_image(cur_img_path).convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
+                    frames = _WAN_I2V(
+                        image=img,
+                        prompt=prompt,
+                        negative_prompt=_NEG_PROMPT,
+                        height=h,
+                        width=w,
+                        num_frames=81,
+                        num_inference_steps=steps,
+                        guidance_scale=5.0,
+                    ).frames[0]
+                else:
+                    _WAN_T2V.to("cuda")
+                    frames = _WAN_T2V(
+                        prompt=prompt,
+                        negative_prompt=_NEG_PROMPT,
+                        height=h,
+                        width=w,
+                        num_frames=81,
+                        num_inference_steps=steps,
+                        guidance_scale=5.0,
+                    ).frames[0]
 
             pil_frames = []
             for fr in frames:
                 if isinstance(fr, Image.Image):
-                    pil = fr
+                    pil = fr.convert("RGB")
                 else:
                     arr = (np.clip(fr, 0, 1) * 255).astype("uint8") if getattr(fr, "dtype", None) != np.uint8 else fr
-                    pil = Image.fromarray(arr)
+                    pil = Image.fromarray(arr).convert("RGB")
                 if quality == "1080p":
                     pil = pil.resize((1920, 1080), Image.Resampling.LANCZOS)
                 pil_frames.append(pil)
@@ -142,6 +143,9 @@ def generate_video_local(prompt: str, quality: str = "480p", image_path: str | N
                 temp_imgs.append(last_png)
                 cur_img_path = last_png
 
+            gc.collect()
+            torch.cuda.empty_cache()
+
         if len(mp4_parts) == 1:
             return mp4_parts[0]
 
@@ -153,6 +157,9 @@ def generate_video_local(prompt: str, quality: str = "480p", image_path: str | N
                 except Exception:
                     pass
         return merged
+    except Exception as e:
+        traceback.print_exc()
+        return f"ERR:{type(e).__name__}: {e}"
     finally:
         for img_p in temp_imgs:
             if os.path.exists(img_p):
