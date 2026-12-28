@@ -244,6 +244,44 @@ async def _run_netcheck(bot) -> list[tuple[str, str, int | None]]:
     return list(results)
 
 
+async def _probe_stats_ms(bot) -> tuple[str, str, str]:
+    async def _api():
+        t0 = time.time()
+        try:
+            await bot.get_me()
+            return f"{round((time.time() - t0) * 1000)}ms"
+        except Exception:
+            return "ERR"
+
+    async def _db():
+        t0 = time.time()
+        try:
+            pool = await db.get_pool()
+            async with pool.acquire() as c:
+                await c.fetchval("SELECT 1")
+            return f"{round((time.time() - t0) * 1000)}ms"
+        except Exception:
+            return "ERR"
+
+    async def _llm():
+        key = os.getenv("GROQ_API_KEY", "") or os.getenv("GROK_API_KEY", "")
+        if not key:
+            return "No Key"
+        t0 = time.time()
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
+                async with s.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={"model": "openai/gpt-oss-20b", "messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 1},
+                ) as r:
+                    return f"{round((time.time() - t0) * 1000)}ms" if r.status == 200 else f"HTTP {r.status}"
+        except Exception:
+            return "ERR"
+
+    return await asyncio.gather(_api(), _db(), _llm())
+
+
 # ==============================================================================
 # 1. /graph — EXOTIC 4K TELEMETRY & ECONOMY VISUALIZER
 # ==============================================================================
@@ -292,7 +330,6 @@ async def _render_graph(bot, mode: str = "sys") -> BytesIO:
             _text(d, (x1 + 26, y1 + 86), val, font=_fit_font(d, val, 345, 38, 22), fill=(255, 255, 255, 255))
         return _export(bg, "graph_eco.jpg")
 
-    # System Telemetry Mode
     _text(d, (54, 62), "RUKA SYSTEM TELEMETRY", font=_font(30), fill=cyan)
     _pill(bg, (780, 39, 1038, 85), f"UP {get_uptime()}", _fit_font(d, f"UP {get_uptime()}", 220, 20, 14), bg=(20, 38, 68, 240), border=(*cyan, 230), text_col=cyan)
 
@@ -310,7 +347,6 @@ async def _render_graph(bot, mode: str = "sys") -> BytesIO:
     _text(d, (54, 286), f"Duels: {rc['duels']}   Bosses: {rc['bosses']}   AI: {rc['ai_users']}", font=_font(20), fill=(195, 225, 250, 240))
     _text(d, (54, 322), f"AniList Cache: {rc['anilist']}   CAPTCHAs: {rc['captchas']}", font=_font(20), fill=(195, 225, 250, 240))
 
-    # Latency Bars
     _glass(bg, (550, 112, 1048, 358), radius=18, fill=(18, 22, 44, 220), border=(*cyan, 195), width=2, sheen=True)
     d = ImageDraw.Draw(bg)
     _text(d, (574, 146), "LIVE API & DB LATENCY", font=_font(22), fill=cyan)
@@ -327,7 +363,6 @@ async def _render_graph(bot, mode: str = "sys") -> BytesIO:
             d.rounded_rectangle((740, py + 4, 740 + min(260, bw), py + 20), radius=7, fill=col)
         py += 40
 
-    # RAM Sparkline Chart
     _glass(bg, (32, 376, 1048, 680), radius=20, fill=(18, 22, 44, 220), border=(*mint, 185), width=2, sheen=True)
     d = ImageDraw.Draw(bg)
     _text(d, (54, 410), f"RAM HISTORY ({len(_RAM_HIST)} SAMPLES)", font=_font(22), fill=mint)
@@ -581,6 +616,8 @@ async def owner_callbacks(query: CallbackQuery):
             BotCommand(command="help", description="Command Guide"),
             BotCommand(command="ruka", description="Chat with Ruka AI"),
             BotCommand(command="imagine", description="Generate AI Art"),
+            BotCommand(command="vid", description="Generate AI Video"),
+            BotCommand(command="edit", description="Edit Replied Photo"),
             BotCommand(command="anime", description="Search Anime"),
             BotCommand(command="search", description="Scan Media / Anime"),
             BotCommand(command="shop", description="15h Gear Shop"),
@@ -851,7 +888,12 @@ async def diag_cmds(message: Message):
     used, lim = _ram_tuple()
 
     if cmd == "stats":
-        return await message.reply(f"📊 <b>Uptime:</b> <code>{get_uptime()}</code> • <b>RAM:</b> <code>{used}/{lim} MB ({round(used/lim*100,1)}%)</code> • <b>Py:</b> <code>{sys.version.split()[0]}</code>", parse_mode="HTML")
+        api_ms, db_ms, llm_ms = await _probe_stats_ms(message.bot)
+        return await message.reply(
+            f"📊 <b>Uptime:</b> <code>{get_uptime()}</code> • <b>RAM:</b> <code>{used}/{lim} MB ({round(used/lim*100,1)}%)</code> • <b>Py:</b> <code>{sys.version.split()[0]}</code>\n"
+            f"⚡ <b>API:</b> <code>{api_ms}</code> • <b>DB:</b> <code>{db_ms}</code> • <b>LLM:</b> <code>{llm_ms}</code>",
+            parse_mode="HTML",
+        )
     if not await is_dev(message.from_user.id):
         return
     if cmd == "botinfo":
@@ -867,7 +909,7 @@ async def diag_cmds(message: Message):
         _clear_all_caches()
         return await message.reply("🧹 All plugin RAM caches cleared!", parse_mode="HTML")
     if cmd == "env" and await is_owner(message.from_user.id):
-        keys = ["BOT_TOKEN", "API_ID", "API_HASH", "DB_URL", "GROQ_API_KEY", "ANILIST_CLIENT_ID", "POLLINATIONS_API_KEY", "LOGS_CHANNEL", "SUPPORT_CHAT_ID"]
+        keys = ["BOT_TOKEN", "API_ID", "API_HASH", "DB_URL", "GROQ_API_KEY", "ANILIST_CLIENT_ID", "POLLINATIONS_API_KEY", "SERPAPI_KEY", "LOGS_CHANNEL", "SUPPORT_CHAT_ID"]
         return await message.reply("🔐 <b>Environment Keys:</b>\n" + "\n".join(f"• <code>{k}</code>: {'✅' if os.getenv(k) else '❌'}" for k in keys), parse_mode="HTML")
 
 
@@ -927,6 +969,8 @@ async def bot_profile_cmds(message: Message):
             BotCommand(command="help", description="Command Guide"),
             BotCommand(command="ruka", description="Chat with Ruka AI"),
             BotCommand(command="imagine", description="Generate AI Art"),
+            BotCommand(command="vid", description="Generate AI Video"),
+            BotCommand(command="edit", description="Edit Replied Photo"),
             BotCommand(command="anime", description="Search Anime"),
             BotCommand(command="search", description="Scan Media / Anime"),
             BotCommand(command="shop", description="15h Gear Shop"),
