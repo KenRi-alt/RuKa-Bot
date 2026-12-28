@@ -56,6 +56,7 @@ class _TinyWindow(OrderedDict):
 _SEEN_USERS = _TinyWindow(1500)
 _SEEN_CHATS = _TinyWindow(600)
 _CMD_RATE = _TinyWindow(500)
+_FS_OK = _TinyWindow(1500)
 _ERR_DEDUP = _TinyWindow(80)
 _BOT_USERNAME = "RuukaChan_bot"
 _CMD_COUNTER = 0
@@ -217,16 +218,19 @@ async def guard_middleware(handler, event: Message | CallbackQuery, data: dict):
                     return await event.answer("🛠️ Ruka is under maintenance.", show_alert=True)
 
                 if fs := await get_bot_config("forcesub"):
-                    try:
-                        mem = await event.bot.get_chat_member(fs, uid)
-                        if mem.status in ("left", "kicked"):
-                            raise ValueError("Not joined")
-                    except Exception:
-                        url = f"https://t.me/{fs.lstrip('@')}" if str(fs).startswith("@") else "https://t.me/RukaSarashinaUpdates"
-                        btn = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Join Updates Channel", url=url, style="primary")]])
-                        if is_msg:
-                            return await event.answer("🔒 <b>Join our updates channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
-                        return await event.answer("🔒 Join our updates channel first!", show_alert=True)
+                    fs_key = (str(fs), uid)
+                    if now - _FS_OK.get(fs_key, 0) > 600:
+                        try:
+                            mem = await event.bot.get_chat_member(fs, uid)
+                            if mem.status in ("left", "kicked"):
+                                raise ValueError("Not joined")
+                            _FS_OK[fs_key] = now
+                        except Exception:
+                            url = f"https://t.me/{fs.lstrip('@')}" if str(fs).startswith("@") else "https://t.me/RukaSarashinaUpdates"
+                            btn = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Join Updates Channel", url=url, style="primary")]])
+                            if is_msg:
+                                return await event.answer("🔒 <b>Join our updates channel first to use Ruka!</b>", reply_markup=btn, parse_mode="HTML")
+                            return await event.answer("🔒 Join our updates channel first!", show_alert=True)
 
         if is_msg and chat.type in ("group", "supergroup"):
             txt = event.text or ""
@@ -337,7 +341,6 @@ async def main():
                 except Exception as e:
                     LOGGER.warning(f"[PLUGIN] {label} skipped: {e}")
 
-        # Keep ai_router last
         routers.append(ai_router)
 
         for r in routers:
@@ -351,6 +354,8 @@ async def main():
                 BotCommand(command="help", description="Complete Command Guide"),
                 BotCommand(command="ruka", description="Chat with Ruka AI"),
                 BotCommand(command="imagine", description="Generate AI Art"),
+                BotCommand(command="vid", description="Generate AI Video"),
+                BotCommand(command="edit", description="Edit Replied Photo"),
                 BotCommand(command="transcribe", description="Voice Note to Text"),
                 BotCommand(command="anime", description="Search Anime"),
                 BotCommand(command="search", description="Google Lens / Web Search"),
@@ -370,6 +375,7 @@ async def main():
                 BotCommand(command="search", description="Google Lens / Web Scan"),
                 BotCommand(command="cat", description="Upload Media to Catbox"),
                 BotCommand(command="ruka", description="Talk to Ruka AI"),
+                BotCommand(command="vid", description="Generate AI Video"),
                 BotCommand(command="info", description="Trainer & Social Card"),
             ], scope=BotCommandScopeAllGroupChats())
         except Exception:
