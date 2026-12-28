@@ -1,10 +1,9 @@
 import os
 import re
+import time
 import html
-import base64
 import random
 import hashlib
-import asyncio
 import urllib.parse
 from io import BytesIO
 from datetime import datetime, timezone
@@ -17,7 +16,6 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     Message,
     CallbackQuery,
-    BufferedInputFile,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     InputMediaPhoto,
@@ -26,12 +24,8 @@ from aiogram.types import (
 
 router = Router()
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "") or os.getenv("GROK_API_KEY", "")
-SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
 SERPAPI_KEY = os.getenv("SERPAPI_KEY", "").strip()
-SAUCENAO_KEY = os.getenv("SAUCENAO_API_KEY", "").strip()
-VISION_MODELS = ["qwen/qwen3.8-27b", "meta-llama/llama-4-maverick-17b-128e-instruct"]
-
+_SEARCH_CD: dict[int, float] = {}
 _HTTP: aiohttp.ClientSession | None = None
 
 MORSE_ENCODE = {
@@ -101,7 +95,7 @@ def _daily_seed(*parts) -> random.Random:
 
 
 # ==============================================================================
-# 1. /cat (/catbox, /tgm) — CATBOX.MOE FILE-TO-LINK WITH RUKA WATERMARK
+# 1. /cat (/catbox, /tgm) — CATBOX.MOE FILE-TO-LINK
 # ==============================================================================
 def _pick_media_file(msg: Message) -> tuple[str | None, str, int]:
     if msg.photo:
@@ -154,7 +148,6 @@ async def catbox_upload_cmd(message: Message):
         url_out = None
         host_note = "Catbox.moe (Permanent)"
 
-        # Primary: Catbox.moe permanent upload
         try:
             form = aiohttp.FormData()
             form.add_field("reqtype", "fileupload")
@@ -166,7 +159,6 @@ async def catbox_upload_cmd(message: Message):
         except Exception:
             pass
 
-        # Backup: Uguu.se (3h temp) if Catbox unreachable
         if not url_out:
             try:
                 form = aiohttp.FormData()
@@ -202,7 +194,7 @@ async def catbox_upload_cmd(message: Message):
 
 
 # ==============================================================================
-# 2. /search — GOOGLE LENS FIRST + AI VISION + TRACE.MOE + SAUCENAO + WEB
+# 2. /search — SERPAPI ONLY (Google Lens + Google Web Search)
 # ==============================================================================
 async def _extract_jpeg(message: Message) -> bytes | None:
     t = message.reply_to_message or message
@@ -259,266 +251,101 @@ async def _upload_temp(jpg: bytes) -> str | None:
                     return u
     except Exception:
         pass
-    try:
-        form = aiohttp.FormData()
-        form.add_field("file", jpg, filename="scan.jpg", content_type="image/jpeg")
-        async with s.post("https://tmpfiles.org/api/v1/upload", data=form, timeout=aiohttp.ClientTimeout(total=8)) as r:
-            if r.status == 200:
-                u = ((await r.json()).get("data") or {}).get("url") or ""
-                if u.startswith("http"):
-                    return u.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
-    except Exception:
-        pass
     return None
-
-
-async def _scan_google_lens(img_url: str | None) -> list[tuple[str, str, str]]:
-    """Returns list of (title, source, link) from Google Lens via Serper.dev or SerpAPI."""
-    if not img_url:
-        return []
-    s = await _session()
-
-    if SERPER_API_KEY:
-        try:
-            async with s.post(
-                "https://google.serper.dev/lens",
-                headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
-                json={"url": img_url},
-                timeout=aiohttp.ClientTimeout(total=12),
-            ) as r:
-                if r.status == 200:
-                    org = (await r.json()).get("organic") or []
-                    return [
-                        (it.get("title") or "Result", it.get("source") or "", it.get("link") or "")
-                        for it in org[:5] if it.get("link")
-                    ]
-        except Exception:
-            pass
-
-    if SERPAPI_KEY:
-        try:
-            async with s.get(
-                "https://serpapi.com/search.json",
-                params={"engine": "google_lens", "url": img_url, "api_key": SERPAPI_KEY},
-                timeout=aiohttp.ClientTimeout(total=12),
-            ) as r:
-                if r.status == 200:
-                    vm = (await r.json()).get("visual_matches") or []
-                    return [
-                        (it.get("title") or "Result", it.get("source") or "", it.get("link") or "")
-                        for it in vm[:5] if it.get("link")
-                    ]
-        except Exception:
-            pass
-
-    return []
-
-
-async def _scan_vision(jpg: bytes, user_q: str = "") -> str | None:
-    if not GROQ_API_KEY:
-        return None
-    b64 = base64.b64encode(jpg).decode("ascii")
-    prompt = (
-        f"User question: {user_q}\nAnswer concisely based on the image."
-        if user_q else
-        "Identify what is in this image concisely (under 90 words, plain text without markdown):\n"
-        "1. Subject/character/person and the anime, game, or series if recognizable.\n"
-        "2. Brief description and any visible text."
-    )
-    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    s = await _session()
-    for model in VISION_MODELS:
-        try:
-            payload = {
-                "model": model,
-                "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}],
-                "temperature": 0.3, "max_completion_tokens": 240,
-            }
-            async with s.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as r:
-                if r.status == 200:
-                    txt = re.sub(r"<think>.*?</think>", "", ((await r.json())["choices"][0]["message"].get("content") or ""), flags=re.S).strip()
-                    if txt:
-                        return txt
-        except Exception:
-            continue
-    return None
-
-
-async def _scan_tracemoe(jpg: bytes) -> dict | None:
-    try:
-        form = aiohttp.FormData()
-        form.add_field("image", jpg, filename="scan.jpg", content_type="image/jpeg")
-        s = await _session()
-        async with s.post("https://api.trace.moe/search?cutBorders&anilistInfo", data=form, timeout=aiohttp.ClientTimeout(total=10)) as r:
-            if r.status == 200:
-                res = (await r.json()).get("result") or []
-                if res and float(res[0].get("similarity") or 0) >= 0.87:
-                    return res[0]
-    except Exception:
-        pass
-    return None
-
-
-async def _scan_saucenao(jpg: bytes) -> dict | None:
-    try:
-        form = aiohttp.FormData()
-        form.add_field("output_type", "2")
-        form.add_field("numres", "3")
-        form.add_field("db", "999")
-        if SAUCENAO_KEY:
-            form.add_field("api_key", SAUCENAO_KEY)
-        form.add_field("file", jpg, filename="scan.jpg", content_type="image/jpeg")
-        s = await _session()
-        async with s.post("https://saucenao.com/search.php", data=form, timeout=aiohttp.ClientTimeout(total=10)) as r:
-            if r.status == 200:
-                res = (await r.json()).get("results") or []
-                if res and float((res[0].get("header") or {}).get("similarity") or 0) >= 62.0:
-                    return res[0]
-    except Exception:
-        pass
-    return None
-
-
-async def _web_search(query_str: str) -> tuple[str | None, list[tuple[str, str]]]:
-    s = await _session()
-    if SERPER_API_KEY:
-        try:
-            async with s.post(
-                "https://google.serper.dev/search",
-                headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
-                json={"q": query_str, "num": 5},
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as r:
-                if r.status == 200:
-                    j = await r.json()
-                    ans = (j.get("answerBox") or {}).get("answer") or (j.get("answerBox") or {}).get("snippet") or (j.get("knowledgeGraph") or {}).get("description")
-                    links = [(x.get("title") or "Result", x.get("link")) for x in (j.get("organic") or [])[:5] if x.get("link")]
-                    return ans, links
-        except Exception:
-            pass
-
-    wiki_txt = None
-    try:
-        async with s.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(query_str.replace(' ', '_'))}") as r:
-            if r.status == 200:
-                wj = await r.json()
-                if wj.get("type") == "standard" and wj.get("extract"):
-                    wiki_txt = wj["extract"][:420]
-    except Exception:
-        pass
-
-    results = []
-    try:
-        hdr = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"}
-        async with s.post("https://html.duckduckgo.com/html/", data={"q": query_str}, headers=hdr) as r:
-            if r.status == 200:
-                body = await r.text()
-                for m in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', body, re.S):
-                    href, title = m.group(1), re.sub(r"<[^>]+>", "", html.unescape(m.group(2))).strip()
-                    if "uddg=" in href:
-                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-                        href = qs.get("uddg", [href])[0]
-                    if title and href.startswith("http"):
-                        results.append((title, href))
-                    if len(results) >= 5:
-                        break
-    except Exception:
-        pass
-    return wiki_txt, results
 
 
 @router.message(Command("search", "scan", "sauce", prefix="/!"))
 async def search_media_cmd(message: Message):
+    if not SERPAPI_KEY:
+        return await message.reply("💢 <code>SERPAPI_KEY</code> is not set in environment variables!", parse_mode="HTML")
+
+    uid, now = message.from_user.id, time.time()
+    if now - _SEARCH_CD.get(uid, 0) < 10:
+        return await message.reply(f"⏳ Wait <code>{int(10 - (now - _SEARCH_CD[uid])) + 1}s</code> before searching again!", parse_mode="HTML")
+
     jpg = await _extract_jpeg(message)
     raw = message.text or message.caption or ""
     q = raw.split(None, 1)[1].strip() if len(raw.split(None, 1)) > 1 else ""
+    s = await _session()
 
     if jpg is None:
         if not q:
             return await message.reply("🔍 Reply to a <b>photo, sticker, GIF, or video</b> with <code>/search</code>, or type <code>/search &lt;query&gt;</code>!", parse_mode="HTML")
-        st = await message.reply("🌐 <i>Searching live web...</i>", parse_mode="HTML")
-        summary, links = await _web_search(q)
-        parts = [f"🌐 <b>Search Results: {html.escape(q)}</b>\n"]
+        _SEARCH_CD[uid] = now
+        st = await message.reply("🌐 <i>Searching Google via SerpAPI...</i>", parse_mode="HTML")
+        summary, links = None, []
+        try:
+            async with s.get(
+                "https://serpapi.com/search.json",
+                params={"engine": "google", "q": q, "api_key": SERPAPI_KEY, "num": 5},
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as r:
+                if r.status == 200:
+                    j = await r.json()
+                    ab = j.get("answer_box") or {}
+                    kg = j.get("knowledge_graph") or {}
+                    summary = ab.get("answer") or ab.get("snippet") or kg.get("description")
+                    links = [
+                        (it.get("title") or "Result", it.get("link"))
+                        for it in (j.get("organic_results") or [])[:5]
+                        if it.get("link")
+                    ]
+        except Exception:
+            pass
+
+        parts = [f"🌐 <b>Google Search: {html.escape(q)}</b>\n"]
         if summary:
-            parts.append(f"<blockquote>{html.escape(summary)}</blockquote>\n")
+            parts.append(f"<blockquote>{html.escape(str(summary)[:500])}</blockquote>\n")
         if links:
             parts.append("\n".join(f"• <a href='{html.escape(u)}'>{html.escape(t[:62])}</a>" for t, u in links))
         elif not summary:
-            parts.append("<i>Tap below to view live Google results directly!</i>")
+            parts.append("<i>No results returned from SerpAPI.</i>")
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="🔍 Google Search", url=f"https://www.google.com/search?q={urllib.parse.quote(q)}", style="primary"),
             InlineKeyboardButton(text="🗑️ Close", callback_data="ef_close", style="danger"),
         ]])
         return await st.edit_text("\n".join(parts), reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
-    st = await message.reply("🔍 <i>Scanning via Google Lens &amp; Reverse Engines...</i>", parse_mode="HTML")
-    temp_url, vision_res, anime_res, sauce_res = await asyncio.gather(
-        _upload_temp(jpg),
-        _scan_vision(jpg, q),
-        _scan_tracemoe(jpg) if not q else asyncio.sleep(0, result=None),
-        _scan_saucenao(jpg) if not q else asyncio.sleep(0, result=None),
-    )
-    lens_hits = await _scan_google_lens(temp_url)
+    _SEARCH_CD[uid] = now
+    st = await message.reply("🔍 <i>Scanning via Google Lens (SerpAPI)...</i>", parse_mode="HTML")
+    temp_url = await _upload_temp(jpg)
+    if not temp_url:
+        return await st.edit_text("💢 Couldn't upload image for Google Lens scan. Try again!", parse_mode="HTML")
 
-    lines = ["🔍 <b>Google Lens &amp; Visual Scan</b>\n"]
-    buttons = []
+    hits = []
+    try:
+        async with s.get(
+            "https://serpapi.com/search.json",
+            params={"engine": "google_lens", "url": temp_url, "api_key": SERPAPI_KEY},
+            timeout=aiohttp.ClientTimeout(total=18),
+        ) as r:
+            if r.status == 200:
+                vm = (await r.json()).get("visual_matches") or []
+                hits = [
+                    (it.get("title") or "Result", it.get("source") or "", it.get("link") or "")
+                    for it in vm[:6] if it.get("link")
+                ]
+    except Exception:
+        pass
 
-    # 1. Google Lens Results Displayed First (Priority!)
-    if lens_hits:
-        lines.append("🌐 <b>Google Lens Matches:</b>")
-        for title, src, link in lens_hits:
+    lines = ["🔍 <b>Google Lens Matches</b>\n"]
+    if hits:
+        for title, src, link in hits:
             src_tag = f" (<i>{html.escape(src)}</i>)" if src else ""
             lines.append(f"• <a href='{html.escape(link)}'>{html.escape(title[:56])}</a>{src_tag}")
-        lines.append("")
+    else:
+        lines.append("<i>No visual matches found—tap below to open full Google Lens.</i>")
 
-    # 2. Anime Scene Match (trace.moe)
-    if anime_res:
-        al = anime_res.get("anilist") or {}
-        t_obj = (al.get("title") or {}) if isinstance(al, dict) else {}
-        title = html.escape(t_obj.get("english") or t_obj.get("romaji") or anime_res.get("filename") or "Unknown")
-        al_id = al.get("id") if isinstance(al, dict) else (al if isinstance(al, int) else None)
-        mm, ss = divmod(int(anime_res.get("from") or 0), 60)
-        sim = round(float(anime_res.get("similarity") or 0) * 100, 1)
-        lines.append(f"🎬 <b>Anime Scene ({sim}%):</b> {title} — Ep <code>{anime_res.get('episode') or '?'}</code> (<code>{mm:02d}:{ss:02d}</code>)\n")
-        row = []
-        if al_id:
-            row.append(InlineKeyboardButton(text="🔗 AniList", url=f"https://anilist.co/anime/{al_id}", style="primary"))
-        if anime_res.get("video"):
-            row.append(InlineKeyboardButton(text="🎞️ Scene Clip", url=anime_res["video"], style="success"))
-        if row:
-            buttons.append(row)
-
-    # 3. SauceNAO Art Match
-    if sauce_res:
-        hd, dt = sauce_res.get("header") or {}, sauce_res.get("data") or {}
-        src_title = dt.get("source") or dt.get("title") or dt.get("material") or hd.get("index_name") or "Matched Source"
-        ext = (dt.get("ext_urls") or [None])[0]
-        lines.append(f"🎨 <b>Artwork Match ({hd.get('similarity', '?')}%):</b> {html.escape(str(src_title))}" + (f" — <a href='{html.escape(ext)}'>Source</a>" if ext else "") + "\n")
-
-    # 4. Vision AI Breakdown
-    if vision_res:
-        lines.append(f"🧠 <b>Visual ID:</b>\n<blockquote>{html.escape(re.sub(r'[*_`]+', '', vision_res)[:1200])}</blockquote>")
-
-    if temp_url:
-        enc = urllib.parse.quote(temp_url, safe="")
-        buttons.append([
-            InlineKeyboardButton(text="🔍 Google Lens (Full Results)", url=f"https://lens.google.com/uploadbyurl?url={enc}", style="primary"),
-        ])
-        buttons.append([
-            InlineKeyboardButton(text="🔎 Yandex", url=f"https://yandex.com/images/search?rpt=imageview&url={enc}", style="success"),
-            InlineKeyboardButton(text="🖼️ TinEye", url=f"https://tineye.com/search?url={enc}", style="primary"),
-        ])
-        if not lens_hits and not SERPER_API_KEY and not SERPAPI_KEY:
-            lines.append("\n<i>Tip: Add a free <code>SERPER_API_KEY</code> (serper.dev) to display Google Lens links right inside this message!</i>")
-    elif not lens_hits and not anime_res and not sauce_res and not vision_res:
-        lines.append("💢 Couldn't scan this image right now—try a clearer frame.")
-
-    buttons.append([InlineKeyboardButton(text="🗑️ Close", callback_data="ef_close", style="danger")])
-    await st.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML", disable_web_page_preview=True)
+    enc = urllib.parse.quote(temp_url, safe="")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔍 Open Full Google Lens", url=f"https://lens.google.com/uploadbyurl?url={enc}", style="primary")],
+        [InlineKeyboardButton(text="🗑️ Close", callback_data="ef_close", style="danger")],
+    ])
+    await st.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
 
 # ==============================================================================
-# 3. NEW UTILITIES (/qr, /short, /paste)
+# 3. UTILITIES (/qr, /short, /paste)
 # ==============================================================================
 @router.message(Command("qr", prefix="/!"))
 async def qr_cmd(message: Message):
