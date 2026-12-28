@@ -26,6 +26,7 @@ _NEG_PROMPT = (
     "ugly, incomplete, extra fingers, poorly drawn hands, poorly drawn faces, deformed, "
     "disfigured, misshapen limbs, fused fingers, still picture, messy background, walking backwards"
 )
+# Width & height are all multiples of 32 (required for Wan2.2-TI2V-5B with expand_timesteps=True)
 _QUALITY_PRESETS = {
     "360p": (640, 352, 20),
     "480p": (832, 480, 24),
@@ -36,7 +37,7 @@ _QUALITY_PRESETS = {
 
 def _gpu_decorator(fn):
     if HAS_SPACES:
-        return spaces.GPU(duration=120)(fn)
+        return spaces.GPU(duration=180)(fn)
     return fn
 
 
@@ -82,20 +83,26 @@ def generate_video_local(prompt: str, quality: str = "480p", image_path: str | N
 
         model_id = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
         if _WAN_T2V is None:
+            print("[VID] Loading Wan2.2-TI2V-5B (expand_timesteps=True)...", flush=True)
             vae = AutoencoderKLWan.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32)
             pipe = WanPipeline.from_pretrained(model_id, vae=vae, torch_dtype=torch.bfloat16)
             pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift=3.0)
             _WAN_T2V = pipe
-            _WAN_I2V = WanImageToVideoPipeline(**pipe.components)
+            i2v_kwargs = {k: v for k, v in pipe.components.items() if k != "expand_timesteps"}
+            i2v_kwargs["expand_timesteps"] = True
+            _WAN_I2V = WanImageToVideoPipeline(**i2v_kwargs)
+            print(f"[VID] Ready! expand_timesteps={getattr(_WAN_I2V.config, 'expand_timesteps', None)}", flush=True)
 
         w, h, base_steps = _QUALITY_PRESETS.get(quality, _QUALITY_PRESETS["480p"])
         chunks = max(1, min(3, int(duration) // 5))
         steps = min(base_steps, 18 if chunks == 3 else (22 if chunks == 2 else base_steps))
         cur_img_path = image_path
 
-        for _ in range(chunks):
+        for idx in range(chunks):
+            is_i2v = bool(cur_img_path and os.path.exists(cur_img_path))
+            print(f"[VID] Chunk {idx + 1}/{chunks} ({'I2V' if is_i2v else 'T2V'} • {w}x{h} • {steps} steps)", flush=True)
             with torch.inference_mode():
-                if cur_img_path and os.path.exists(cur_img_path):
+                if is_i2v:
                     _WAN_I2V.to("cuda")
                     img = load_image(cur_img_path).convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
                     frames = _WAN_I2V(
@@ -136,7 +143,7 @@ def generate_video_local(prompt: str, quality: str = "480p", image_path: str | N
             export_to_video(pil_frames, mp4_p, fps=16)
             mp4_parts.append(mp4_p)
 
-            if chunks > 1:
+            if idx + 1 < chunks:
                 fd_i, last_png = tempfile.mkstemp(suffix=".png", prefix="ruka_last_")
                 os.close(fd_i)
                 pil_frames[-1].save(last_png, format="PNG")
@@ -175,7 +182,7 @@ builtins.RUKA_GENERATE_VIDEO = generate_video_local
 def _run_ruka():
     while True:
         try:
-            print("[APP] Launching RUKA...", flush=True)
+            print("[APP] Launching RUKA (Wan 2.2 TI2V-5B, expand_timesteps=True)...", flush=True)
             runpy.run_module("RUKA", run_name="__main__")
         except Exception as e:
             traceback.print_exc()
