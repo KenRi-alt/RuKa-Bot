@@ -443,10 +443,15 @@ async def _extend_video_prompt(raw_prompt: str, is_i2v: bool = False) -> str:
     try:
         s = await _session()
         sys_p = (
-            "Rewrite the user's video prompt into ONE clear, natural English sentence (under 55 words) for AI video generation. "
-            "CRITICAL: Stay 100% faithful to the user's exact words—do NOT invent new objects or misinterpret adjectives "
-            "(for example, 'an orange cat' means orange-colored fur, NOT an orange fruit). "
-            + ("Focus only on smooth natural motion, facial expression, and camera movement for the provided image." if is_i2v else "Describe the exact subject, smooth natural motion, crisp anatomy/eyes, camera angle, and lighting.")
+            "Rewrite the user's video prompt into ONE clear, natural English sentence (under 55 words) for Wan 2.2 AI video generation. "
+            "CRITICAL: Stay 100% faithful to the user's exact words—do NOT invent extra objects or misinterpret adjectives "
+            "(e.g. 'orange cat' means orange-furred cat, NOT an orange fruit). "
+            + (
+                "Focus strictly on smooth natural motion, facial expression, blinking/eyes, and subtle camera movement for the provided image."
+                if is_i2v else
+                "Include crisp anatomy, natural expressive eyes, smooth fluid motion, cinematic lighting, and style cues "
+                "(if anime: '2D anime style, clean lineart, vibrant cel shading'; if realistic human: 'photorealistic, natural skin texture, 35mm cinematic lighting')."
+            )
         )
         async with s.post(
             GROQ_URL,
@@ -454,7 +459,7 @@ async def _extend_video_prompt(raw_prompt: str, is_i2v: bool = False) -> str:
             json={
                 "model": GROQ_MODELS[0],
                 "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": raw_prompt}],
-                "temperature": 0.4,
+                "temperature": 0.35,
                 "max_completion_tokens": 100,
             },
             timeout=aiohttp.ClientTimeout(total=8),
@@ -499,6 +504,8 @@ async def _render_and_send_vid(target_msg: Message, uid: int, jid: str, quality:
             mode_lbl = "I2V" if job.get("img_path") else "T2V"
             await target_msg.answer_video(
                 FSInputFile(out_path, filename=f"ruka_{quality}.mp4"),
+                duration=5,
+                supports_streaming=True,
                 caption=f"🎬 <b>Wan 2.2 ({mode_lbl} • {quality} • 5s)</b>\n<code>{html.escape(job['raw'])}</code>",
                 reply_markup=_vid_kb(uid, jid, quality),
                 parse_mode="HTML",
