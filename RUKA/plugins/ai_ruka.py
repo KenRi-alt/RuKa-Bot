@@ -5,6 +5,7 @@ import html
 import base64
 import builtins
 import tempfile
+import traceback
 import asyncio
 import urllib.parse
 from io import BytesIO
@@ -63,6 +64,7 @@ _HTTP: aiohttp.ClientSession | None = None
 _VID_LOCK = asyncio.Lock()
 _VID_CD: dict[int, float] = {}
 _VID_QUAL: dict[int, str] = {}
+_VID_DUR: dict[int, int] = {}
 _VID_JOBS: dict[str, dict] = {}
 
 
@@ -319,7 +321,7 @@ async def transcribe_cmd(message: Message):
 
 
 # ==============================================================================
-# 3. /imagine, /edit (Photo Edit), & LOCAL /vid (Wan 2.2 TI2V 5B + Quality UI)
+# 3. /imagine, /edit (Photo Edit), & LOCAL /vid (Wan 2.2 TI2V 5B + 5s/10s/15s)
 # ==============================================================================
 async def _generate_image_bytes(prompt: str, wait_msg: Message | None = None) -> tuple[bytes | None, str]:
     s = await _session()
@@ -473,23 +475,31 @@ async def _extend_video_prompt(raw_prompt: str, is_i2v: bool = False) -> str:
     return raw_prompt
 
 
-def _vid_kb(uid: int, jid: str, active_q: str) -> InlineKeyboardMarkup:
-    qs = ["360p", "480p", "720p", "1080p"]
-    row = [
+def _vid_kb(uid: int, jid: str, active_q: str, active_d: int) -> InlineKeyboardMarkup:
+    q_row = [
         InlineKeyboardButton(
             text=f"{'✅ ' if q == active_q else ''}{q}",
             callback_data=f"vidq_{jid}_{q}",
             style="success" if q == active_q else "primary",
         )
-        for q in qs
+        for q in ("360p", "480p", "720p", "1080p")
+    ]
+    d_row = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if d == active_d else ''}{d}s",
+            callback_data=f"vidd_{jid}_{d}",
+            style="success" if d == active_d else "primary",
+        )
+        for d in (5, 10, 15)
     ]
     return InlineKeyboardMarkup(inline_keyboard=[
-        row,
+        q_row,
+        d_row,
         [InlineKeyboardButton(text="🗑️ Delete", callback_data=f"ai_del_{uid}", style="danger")],
     ])
 
 
-async def _render_and_send_vid(target_msg: Message, uid: int, jid: str, quality: str):
+async def _render_and_send_vid(target_msg: Message, uid: int, jid: str, quality: str, duration: int):
     vid_fn = getattr(builtins, "RUKA_GENERATE_VIDEO", None)
     job = _VID_JOBS.get(jid)
     if not vid_fn or not job:
@@ -498,21 +508,22 @@ async def _render_and_send_vid(target_msg: Message, uid: int, jid: str, quality:
         out_path = None
         try:
             await target_msg.bot.send_chat_action(target_msg.chat.id, "upload_video")
-            out_path = await asyncio.to_thread(vid_fn, job["expanded"], quality, job.get("img_path"))
+            out_path = await asyncio.to_thread(vid_fn, job["expanded"], quality, job.get("img_path"), duration)
             try: await target_msg.delete()
             except Exception: pass
             mode_lbl = "I2V" if job.get("img_path") else "T2V"
             await target_msg.answer_video(
-                FSInputFile(out_path, filename=f"ruka_{quality}.mp4"),
-                duration=5,
+                FSInputFile(out_path, filename=f"ruka_{quality}_{duration}s.mp4"),
+                duration=duration,
                 supports_streaming=True,
-                caption=f"🎬 <b>Wan 2.2 ({mode_lbl} • {quality} • 5s)</b>\n<code>{html.escape(job['raw'])}</code>",
-                reply_markup=_vid_kb(uid, jid, quality),
+                caption=f"🎬 <b>Wan 2.2 ({mode_lbl} • {quality} • {duration}s)</b>\n<code>{html.escape(job['raw'])}</code>",
+                reply_markup=_vid_kb(uid, jid, quality, duration),
                 parse_mode="HTML",
             )
         except Exception as e:
-            LOGGER.error(f"[VID] {e}")
-            try: await target_msg.edit_text(f"💢 Video render failed: <code>{html.escape(str(e)[:200])}</code>", parse_mode="HTML")
+            LOGGER.error(f"[VID] {traceback.format_exc()}")
+            err_txt = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            try: await target_msg.edit_text(f"💢 Video render failed: <code>{html.escape(err_txt[:200])}</code>", parse_mode="HTML")
             except Exception: pass
         finally:
             if out_path and os.path.exists(out_path):
@@ -532,8 +543,9 @@ async def vid_cmd(message: Message):
     if len(p) < 2 and not fid:
         return await message.answer(
             "🎬 <b>Wan 2.2 Video Generator</b>\n\n"
-            "• <code>/vid an orange-furred cat dancing on a street</code>\n"
-            "• Reply to any <b>photo</b> with <code>/vid smooth camera zoom, hair blowing in wind</code>",
+            "• <code>/vid a samurai dancing on ice</code>\n"
+            "• <code>/vid 15s a girl walking in neon rain</code>\n"
+            "• Reply to any <b>photo</b> with <code>/vid smooth camera zoom</code>",
             parse_mode="HTML",
         )
 
@@ -543,10 +555,17 @@ async def vid_cmd(message: Message):
     if _VID_LOCK.locked():
         return await message.reply("⏳ Another video is currently rendering on GPU—try again in a moment!", parse_mode="HTML")
 
-    raw_prompt = p[1].strip()[:300] if len(p) > 1 else "smooth cinematic natural motion"
+    raw_prompt = p[1].strip() if len(p) > 1 else "smooth cinematic natural motion"
+    duration = _VID_DUR.get(uid, 5)
+    if m_dur := re.match(r"^(5|10|15)s\s+(.+)$", raw_prompt, re.I):
+        duration = int(m_dur.group(1))
+        raw_prompt = m_dur.group(2).strip()
+        _VID_DUR[uid] = duration
+
+    raw_prompt = raw_prompt[:300]
     quality = _VID_QUAL.get(uid, "480p")
     _VID_CD[uid] = now
-    wait = await message.reply(f"🎬 <i>Rendering 5s clip on Wan 2.2 (5B • {quality})...</i>", parse_mode="HTML")
+    wait = await message.reply(f"🎬 <i>Rendering {duration}s clip on Wan 2.2 (5B • {quality})...</i>", parse_mode="HTML")
 
     img_path = None
     if fid:
@@ -568,12 +587,12 @@ async def vid_cmd(message: Message):
             try: os.remove(old_j["img_path"])
             except Exception: pass
 
-    await _render_and_send_vid(wait, uid, jid, quality)
+    await _render_and_send_vid(wait, uid, jid, quality, duration)
 
 
-@router.callback_query(F.data.startswith("vidq_"))
-async def vid_quality_cb(query: CallbackQuery):
-    _, jid, quality = query.data.split("_", 2)
+@router.callback_query(F.data.startswith(("vidq_", "vidd_")))
+async def vid_option_cb(query: CallbackQuery):
+    prefix, jid, val = query.data.split("_", 2)
     job = _VID_JOBS.get(jid)
     if not job:
         return await query.answer("⌛ Video job expired—run /vid again!", show_alert=True)
@@ -582,10 +601,17 @@ async def vid_quality_cb(query: CallbackQuery):
     if _VID_LOCK.locked():
         return await query.answer("⏳ GPU busy—wait a moment!", show_alert=True)
 
-    _VID_QUAL[query.from_user.id] = quality
-    await query.answer(f"🎬 Re-rendering in {quality}...")
-    wait = await query.message.reply(f"🎬 <i>Re-rendering in <b>{quality}</b> on Wan 2.2 (5B)...</i>", parse_mode="HTML")
-    await _render_and_send_vid(wait, query.from_user.id, jid, quality)
+    uid = query.from_user.id
+    if prefix == "vidq":
+        _VID_QUAL[uid] = val
+    else:
+        _VID_DUR[uid] = int(val)
+
+    quality = _VID_QUAL.get(uid, "480p")
+    duration = _VID_DUR.get(uid, 5)
+    await query.answer(f"🎬 Rendering {quality} • {duration}s...")
+    wait = await query.message.reply(f"🎬 <i>Re-rendering <b>{duration}s</b> clip in <b>{quality}</b> on Wan 2.2 (5B)...</i>", parse_mode="HTML")
+    await _render_and_send_vid(wait, uid, jid, quality, duration)
 
 
 @router.callback_query(F.data.startswith("ai_del_"))
