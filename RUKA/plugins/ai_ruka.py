@@ -1,7 +1,9 @@
 import os
 import re
+import time
 import html
 import base64
+import builtins
 import asyncio
 import urllib.parse
 from io import BytesIO
@@ -11,7 +13,7 @@ import aiohttp
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.dispatcher.event.bases import SkipHandler
-from aiogram.types import Message, CallbackQuery, BufferedInputFile, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, BufferedInputFile, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 
 from RUKA import LOGGER
 from RUKA.utils.db import get_bot_config, set_bot_config
@@ -56,6 +58,8 @@ USER_MEMORY = _LRU(300)
 CHAT_FEED = _LRU(200)
 _BOT_ID: int | None = None
 _HTTP: aiohttp.ClientSession | None = None
+_VID_LOCK = asyncio.Lock()
+_VID_CD: dict[int, float] = {}
 
 
 async def _session() -> aiohttp.ClientSession:
@@ -103,7 +107,6 @@ async def ask_ruka_ai(user_id: int, prompt: str, chat_id: int = None, use_memory
     messages = [{"role": "system", "content": sys_content}] + history + [{"role": "user", "content": prompt}]
     s = await _session()
 
-    # 1. Groq primary
     if GROQ_API_KEY:
         headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
         for model in GROQ_MODELS:
@@ -122,7 +125,6 @@ async def ask_ruka_ai(user_id: int, prompt: str, chat_id: int = None, use_memory
             except Exception as e:
                 LOGGER.warning(f"[AI] Groq {model}: {e}")
 
-    # 2. Cloudflare Workers AI backup LLM
     if CF_ACCOUNT_ID and CF_API_TOKEN:
         cf_hdr = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
         for cf_m in CF_CHAT_MODELS:
@@ -140,7 +142,6 @@ async def ask_ruka_ai(user_id: int, prompt: str, chat_id: int = None, use_memory
             except Exception as e:
                 LOGGER.warning(f"[AI] Cloudflare {cf_m}: {e}")
 
-    # 3. Pollinations fallback
     try:
         headers = {"Content-Type": "application/json"}
         if POLLINATIONS_KEY:
@@ -161,7 +162,7 @@ async def ask_ruka_ai(user_id: int, prompt: str, chat_id: int = None, use_memory
 
 
 # ==============================================================================
-# 1. /ai, /ruka, /ask (Includes /ai off | /ai on | /ai status)
+# 1. /ai, /ruka, /ask
 # ==============================================================================
 @router.message(Command("ai", "ask", "ruka", prefix="/!"))
 async def ruka_ai_cmd(message: Message):
@@ -275,7 +276,6 @@ async def transcribe_cmd(message: Message):
         s = await _session()
         text_out = None
 
-        # 1. Groq Whisper (fast)
         if GROQ_API_KEY:
             try:
                 form = aiohttp.FormData()
@@ -292,7 +292,6 @@ async def transcribe_cmd(message: Message):
             except Exception as e:
                 LOGGER.warning(f"[STT] Groq: {e}")
 
-        # 2. Cloudflare @cf/openai/whisper backup
         if not text_out and CF_ACCOUNT_ID and CF_API_TOKEN:
             try:
                 url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/openai/whisper"
@@ -316,7 +315,7 @@ async def transcribe_cmd(message: Message):
 
 
 # ==============================================================================
-# 3. /imagine (Cloudflare FLUX -> Pollinations -> Dynamic AI Horde)
+# 3. /imagine & LOCAL /vid (Wan 2.1 T2V 1.3B + Prompt Extender)
 # ==============================================================================
 async def _generate_image_bytes(prompt: str, wait_msg: Message | None = None) -> tuple[bytes | None, str]:
     s = await _session()
@@ -452,6 +451,92 @@ async def imagine_cmd(message: Message):
     await wait.edit_text("💢 Public image queue is overloaded or timed out!", parse_mode="HTML")
 
 
+async def _extend_video_prompt(raw_prompt: str) -> str:
+    """Expands short user prompt into a rich, motion-focused Wan 2.1 prompt."""
+    if not GROQ_API_KEY:
+        return raw_prompt
+    try:
+        s = await _session()
+        async with s.post(
+            GROQ_URL,
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+            json={
+                "model": GROQ_MODELS[0],
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Rewrite the user's text-to-video prompt into ONE vivid, cinematic English sentence "
+                            "(under 60 words) describing subject appearance, smooth motion, camera movement, and lighting. "
+                            "Output ONLY the expanded prompt, no quotes or markdown."
+                        ),
+                    },
+                    {"role": "user", "content": raw_prompt},
+                ],
+                "temperature": 0.6,
+                "max_completion_tokens": 110,
+            },
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status == 200:
+                out = re.sub(r"<think>.*?</think>", "", ((await resp.json())["choices"][0]["message"].get("content") or ""), flags=re.S).strip()
+                if len(out) > 15:
+                    return out[:450]
+    except Exception:
+        pass
+    return raw_prompt
+
+
+@router.message(Command("vid", "video", prefix="/!"))
+async def vid_cmd(message: Message):
+    vid_fn = getattr(builtins, "RUKA_GENERATE_VIDEO", None)
+    if not vid_fn:
+        return await message.reply("🎬 Local video engine is only active when launched via <code>app.py</code> (ZeroGPU)!", parse_mode="HTML")
+
+    p = message.text.split(None, 1)
+    if len(p) < 2:
+        return await message.answer("🎬 Example: <code>/vid anime girl walking under neon cherry blossoms</code>", parse_mode="HTML")
+
+    uid, now = message.from_user.id, time.time()
+    if now - _VID_CD.get(uid, 0) < 60:
+        return await message.reply(f"⏳ Video cooldown: wait <code>{int(60 - (now - _VID_CD[uid]))}s</code>!", parse_mode="HTML")
+    if _VID_LOCK.locked():
+        return await message.reply("⏳ Another video is currently rendering on GPU—try again in a moment!", parse_mode="HTML")
+
+    raw_prompt = p[1].strip()[:300]
+    _VID_CD[uid] = now
+    wait = await message.reply("🎬 <i>Enhancing prompt &amp; rendering on Wan 2.1 (1.3B)... (~45s)</i>", parse_mode="HTML")
+
+    async with _VID_LOCK:
+        expanded = await _extend_video_prompt(raw_prompt)
+        out_path = None
+        try:
+            await message.bot.send_chat_action(message.chat.id, "upload_video")
+            out_path = await asyncio.to_thread(vid_fn, expanded)
+            try:
+                await wait.delete()
+            except Exception:
+                pass
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🗑️ Delete", callback_data=f"ai_del_{uid}", style="danger")
+            ]])
+            await message.reply_video(
+                FSInputFile(out_path, filename="ruka_wan21.mp4"),
+                caption=f"🎬 <b>Wan 2.1 T2V (1.3B)</b>\n<code>{html.escape(raw_prompt)}</code>",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            LOGGER.error(f"[VID] {e}")
+            await wait.edit_text(f"💢 Video render failed: <code>{html.escape(str(e)[:200])}</code>", parse_mode="HTML")
+        finally:
+            if out_path and os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except Exception:
+                    pass
+
+
 @router.callback_query(F.data.startswith("ai_del_"))
 async def ai_del_cb(query: CallbackQuery):
     if query.from_user.id != int(query.data.split("_")[2]):
@@ -470,7 +555,7 @@ async def clear_ai_memory(message: Message):
 
 
 # ==============================================================================
-# 4. PASSIVE AUTO-CHAT WATCHER (Never Swallows Commands!)
+# 4. PASSIVE AUTO-CHAT WATCHER
 # ==============================================================================
 @router.message(F.text | F.caption)
 async def neuro_chat_watcher(message: Message):
