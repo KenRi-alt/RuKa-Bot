@@ -14,7 +14,6 @@ from collections import OrderedDict
 import aiohttp
 from aiogram import Router, F
 from aiogram.filters import Command
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.types import Message, CallbackQuery, BufferedInputFile, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -323,7 +322,7 @@ async def transcribe_cmd(message: Message):
 # ==============================================================================
 # 3. /imagine, /edit (Photo Edit), & LOCAL /vid (Wan 2.2 TI2V 5B + 5s/10s/15s)
 # ==============================================================================
-async def _generate_image_bytes(prompt: str, wait_msg: Message | None = None) -> tuple[bytes | None, str]:
+async def _generate_image_bytes(prompt: str) -> tuple[bytes | None, str]:
     s = await _session()
 
     if CF_ACCOUNT_ID and CF_API_TOKEN:
@@ -374,10 +373,12 @@ async def imagine_cmd(message: Message):
     wait = await message.reply("🎨 <i>Painting your vision...</i>", parse_mode="HTML")
     await message.bot.send_chat_action(message.chat.id, "upload_photo")
 
-    img_bytes, engine = await _generate_image_bytes(prompt, wait_msg=wait)
+    img_bytes, engine = await _generate_image_bytes(prompt)
     if img_bytes:
-        try: await wait.delete()
-        except Exception: pass
+        try:
+            await wait.delete()
+        except Exception:
+            pass
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="🗑️ Delete", callback_data=f"ai_del_{message.from_user.id}", style="danger")
         ]])
@@ -423,8 +424,10 @@ async def edit_photo_cmd(message: Message):
         async with s.get(url, headers=hdr, timeout=aiohttp.ClientTimeout(total=45)) as ir:
             if ir.status == 200 and ir.headers.get("Content-Type", "").startswith("image/"):
                 raw = await ir.read()
-                try: await wait.delete()
-                except Exception: pass
+                try:
+                    await wait.delete()
+                except Exception:
+                    pass
                 kb = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="🗑️ Delete", callback_data=f"ai_del_{message.from_user.id}", style="danger")
                 ]])
@@ -509,8 +512,27 @@ async def _render_and_send_vid(target_msg: Message, uid: int, jid: str, quality:
         try:
             await target_msg.bot.send_chat_action(target_msg.chat.id, "upload_video")
             out_path = await asyncio.to_thread(vid_fn, job["expanded"], quality, job.get("img_path"), duration)
-            try: await target_msg.delete()
-            except Exception: pass
+            if not out_path:
+                _VID_CD.pop(uid, None)
+                return await target_msg.edit_text("💢 Video render returned empty output.", parse_mode="HTML")
+            if isinstance(out_path, str) and out_path.startswith("ERR:"):
+                _VID_CD.pop(uid, None)
+                err_msg = out_path[4:]
+                out_path = None
+                return await target_msg.edit_text(
+                    f"💢 Video render failed: <code>{html.escape(err_msg[:300])}</code>",
+                    parse_mode="HTML",
+                )
+            if not os.path.exists(out_path):
+                _VID_CD.pop(uid, None)
+                return await target_msg.edit_text(
+                    f"💢 Video output file missing: <code>{html.escape(str(out_path)[:200])}</code>",
+                    parse_mode="HTML",
+                )
+            try:
+                await target_msg.delete()
+            except Exception:
+                pass
             mode_lbl = "I2V" if job.get("img_path") else "T2V"
             await target_msg.answer_video(
                 FSInputFile(out_path, filename=f"ruka_{quality}_{duration}s.mp4"),
@@ -521,14 +543,19 @@ async def _render_and_send_vid(target_msg: Message, uid: int, jid: str, quality:
                 parse_mode="HTML",
             )
         except Exception as e:
+            _VID_CD.pop(uid, None)
             LOGGER.error(f"[VID] {traceback.format_exc()}")
             err_txt = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            try: await target_msg.edit_text(f"💢 Video render failed: <code>{html.escape(err_txt[:200])}</code>", parse_mode="HTML")
-            except Exception: pass
+            try:
+                await target_msg.edit_text(f"💢 Video render failed: <code>{html.escape(err_txt[:300])}</code>", parse_mode="HTML")
+            except Exception:
+                pass
         finally:
             if out_path and os.path.exists(out_path):
-                try: os.remove(out_path)
-                except Exception: pass
+                try:
+                    os.remove(out_path)
+                except Exception:
+                    pass
 
 
 @router.message(Command("vid", "video", prefix="/!"))
@@ -584,8 +611,10 @@ async def vid_cmd(message: Message):
         old_k = next(iter(_VID_JOBS))
         old_j = _VID_JOBS.pop(old_k, {})
         if old_j.get("img_path") and os.path.exists(old_j["img_path"]):
-            try: os.remove(old_j["img_path"])
-            except Exception: pass
+            try:
+                os.remove(old_j["img_path"])
+            except Exception:
+                pass
 
     await _render_and_send_vid(wait, uid, jid, quality, duration)
 
