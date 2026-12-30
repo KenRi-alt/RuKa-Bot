@@ -1,13 +1,16 @@
 import os
 import re
+import gc
 import ast
 import sys
 import html
 import json
 import time
 import shutil
+import ctypes
 import logging
 import asyncio
+import builtins
 import resource
 import traceback
 import importlib.metadata
@@ -167,6 +170,77 @@ def _clear_all_caches():
                     obj.clear()
         except Exception:
             pass
+
+
+def _vid_is_on() -> bool:
+    fn = getattr(builtins, "RUKA_VIDEO_STATUS", None)
+    if fn:
+        try:
+            return bool(fn().get("enabled", True))
+        except Exception:
+            pass
+    return bool(getattr(builtins, "RUKA_VID_ENABLED", True))
+
+
+def _release_vid_resources(clear_disk: bool = False) -> str:
+    before_mb, lim_mb = _ram_tuple()
+    jobs_cleared = 0
+    try:
+        from RUKA.plugins.ai_ruka import _VID_JOBS
+        for job in list(_VID_JOBS.values()):
+            p = job.get("img_path") if isinstance(job, dict) else None
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        jobs_cleared = len(_VID_JOBS)
+        _VID_JOBS.clear()
+    except Exception:
+        pass
+
+    unload_fn = getattr(builtins, "RUKA_UNLOAD_VIDEO", None)
+    if unload_fn:
+        info = unload_fn(clear_disk=clear_disk)
+        tmp_removed = info.get("tmp_removed", 0)
+        unloaded_pipe = info.get("unloaded_pipe", False)
+        freed_disk = info.get("freed_disk_gb", 0.0)
+        cache_left = info.get("cache_disk_gb", 0.0)
+    else:
+        builtins.RUKA_VID_ENABLED = False
+        tmp_removed = 0
+        unloaded_pipe = False
+        freed_disk = 0.0
+        cache_left = 0.0
+        gc.collect()
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            try:
+                if torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+            except Exception:
+                pass
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+    after_mb, _ = _ram_tuple()
+    delta = before_mb - after_mb
+    delta_txt = f"-{delta} MB" if delta > 0 else "0 MB"
+    disk_line = (
+        f"• <b>Disk Freed:</b> <code>{freed_disk:.2f} GB</code> (Cache left: <code>{cache_left:.2f} GB</code>)\n"
+        if clear_disk else
+        f"• <b>Disk Cache Kept:</b> <code>{cache_left:.2f} GB</code> (use <code>/vidkill disk</code> to wipe)\n"
+    )
+    return (
+        f"🛑 <b>Video Engine Killed &amp; Paused</b>\n\n"
+        f"• <b>Status:</b> <code>OFF</code> (use <code>/vidon</code> to resume)\n"
+        f"• <b>Pipeline Freed:</b> <code>{'Yes' if unloaded_pipe else 'Already idle'}</code> • <b>Jobs Cleared:</b> <code>{jobs_cleared}</code>\n"
+        f"• <b>Temp Files Deleted:</b> <code>{tmp_removed}</code>\n"
+        f"{disk_line}"
+        f"• <b>RAM:</b> <code>{before_mb} MB → {after_mb} MB / {lim_mb} MB</code> (<i>{delta_txt}</i>)"
+    )
 
 
 async def _resolve_uid_arg(message: Message) -> tuple[int | None, str]:
@@ -418,6 +492,7 @@ async def graph_cmd(message: Message):
 async def _panel_text_markup() -> tuple[str, InlineKeyboardMarkup]:
     m_on = (await db.get_bot_config("maintenance", "off")) == "on"
     fs = await db.get_bot_config("forcesub")
+    vid_on = _vid_is_on()
     used, lim = _ram_tuple()
     pct = round((used / lim) * 100, 1)
     rc = _runtime_counts()
@@ -425,7 +500,8 @@ async def _panel_text_markup() -> tuple[str, InlineKeyboardMarkup]:
         f"👑 <b>Ruka Command Center</b>\n\n"
         f"⏱️ <b>Uptime:</b> <code>{get_uptime()}</code>\n"
         f"💾 <b>RAM:</b> {_bar(pct)} <code>{used}/{lim} MB ({pct}%)</code>\n"
-        f"⚡ <b>Live:</b> <code>{rc['duels']} Duels</code> • <code>{rc['bosses']} Bosses</code> • <code>{rc['ai_users']} AI</code> • <code>{rc['captchas']} CAPTCHA</code>"
+        f"⚡ <b>Live:</b> <code>{rc['duels']} Duels</code> • <code>{rc['bosses']} Bosses</code> • <code>{rc['ai_users']} AI</code> • <code>{rc['captchas']} CAPTCHA</code>\n"
+        f"🎬 <b>Video Engine:</b> <code>{'ON' if vid_on else 'OFF (RAM Released)'}</code>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -437,14 +513,17 @@ async def _panel_text_markup() -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton(text=f"🛠️ Maint: {'ON' if m_on else 'OFF'}", callback_data="own_maint", style="danger" if m_on else "success"),
         ],
         [
+            InlineKeyboardButton(text=f"🎬 VID: {'ON' if vid_on else 'OFF'}", callback_data="own_vidtog", style="success" if vid_on else "danger"),
             InlineKeyboardButton(text=f"📢 ForceSub: {'ON' if fs else 'OFF'}", callback_data="own_fs", style="primary"),
-            InlineKeyboardButton(text="🧹 Clear Caches", callback_data="own_cache", style="success"),
         ],
         [
+            InlineKeyboardButton(text="🧹 Clear Caches", callback_data="own_cache", style="success"),
             InlineKeyboardButton(text="📋 Sync / Menu", callback_data="own_cmds", style="primary"),
-            InlineKeyboardButton(text="🔄 Restart Bot", callback_data="own_rstask", style="danger"),
         ],
-        [InlineKeyboardButton(text="❌ Close", callback_data="own_close", style="danger")],
+        [
+            InlineKeyboardButton(text="🔄 Restart Bot", callback_data="own_rstask", style="danger"),
+            InlineKeyboardButton(text="❌ Close", callback_data="own_close", style="danger"),
+        ],
     ])
     return txt, kb
 
@@ -455,6 +534,54 @@ async def owner_panel_cmd(message: Message):
         return
     txt, kb = await _panel_text_markup()
     await message.reply(txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.message(Command("vidkill", "vidoff", "vidon", "vidmem", prefix="/!"))
+async def vid_control_cmds(message: Message):
+    if not await is_owner(message.from_user.id):
+        return
+    parts = message.text.split()
+    cmd = parts[0].lstrip("/!").split("@")[0].lower()
+
+    if cmd in ("vidkill", "vidoff"):
+        clear_disk = len(parts) > 1 and parts[1].lower() in ("disk", "cache", "all", "--disk")
+        res = _release_vid_resources(clear_disk=clear_disk)
+        return await message.reply(res, parse_mode="HTML")
+
+    if cmd == "vidon":
+        set_fn = getattr(builtins, "RUKA_SET_VIDEO_ENABLED", None)
+        if set_fn:
+            set_fn(True)
+        else:
+            builtins.RUKA_VID_ENABLED = True
+        return await message.reply("🎬 <b>Video Engine Re-Enabled!</b> <code>/vid</code> is ready again.", parse_mode="HTML")
+
+    used, lim = _ram_tuple()
+    st_fn = getattr(builtins, "RUKA_VIDEO_STATUS", None)
+    st = st_fn() if st_fn else {
+        "enabled": _vid_is_on(),
+        "pipe_loaded": False,
+        "weights_ready": False,
+        "cache_disk_gb": 0.0,
+        "torch_loaded": "torch" in sys.modules,
+        "diffusers_loaded": "diffusers" in sys.modules,
+    }
+    jobs = 0
+    try:
+        from RUKA.plugins.ai_ruka import _VID_JOBS
+        jobs = len(_VID_JOBS)
+    except Exception:
+        pass
+    await message.reply(
+        f"🎬 <b>Video Engine Telemetry</b>\n\n"
+        f"• <b>Status:</b> <code>{'ON' if st['enabled'] else 'OFF (Paused)'}</code>\n"
+        f"• <b>Pipeline in RAM:</b> <code>{'Loaded' if st['pipe_loaded'] else 'Unloaded'}</code> • <b>Jobs:</b> <code>{jobs}</code>\n"
+        f"• <b>Modules Loaded:</b> <code>torch={'Yes' if st['torch_loaded'] else 'No'}</code> • <code>diffusers={'Yes' if st['diffusers_loaded'] else 'No'}</code>\n"
+        f"• <b>Disk Cache:</b> <code>{st['cache_disk_gb']:.2f} GB</code>\n"
+        f"• <b>RAM:</b> <code>{used}/{lim} MB ({round(used/lim*100,1)}%)</code>\n\n"
+        f"<i>Use <code>/vidkill</code> to release RAM &amp; pause, <code>/vidkill disk</code> to also wipe cache, or <code>/vidon</code> to resume.</i>",
+        parse_mode="HTML",
+    )
 
 
 @router.message(Command("logs", "errors", "netcheck", prefix="/!"))
@@ -507,6 +634,23 @@ async def owner_callbacks(query: CallbackQuery):
         txt, kb = await _panel_text_markup()
         await query.message.edit_text(txt, reply_markup=kb, parse_mode="HTML")
         return await query.answer()
+
+    if act == "vidtog":
+        if not await is_owner(uid):
+            return await query.answer()
+        if _vid_is_on():
+            _release_vid_resources(clear_disk=False)
+            note = "🛑 Video Engine killed & RAM freed!"
+        else:
+            set_fn = getattr(builtins, "RUKA_SET_VIDEO_ENABLED", None)
+            if set_fn:
+                set_fn(True)
+            else:
+                builtins.RUKA_VID_ENABLED = True
+            note = "🎬 Video Engine re-enabled!"
+        txt, kb = await _panel_text_markup()
+        await query.message.edit_text(txt, reply_markup=kb, parse_mode="HTML")
+        return await query.answer(note, show_alert=True)
 
     if act == "graph":
         mode = parts[2]
