@@ -1,7 +1,11 @@
 import os
 import gc
+import sys
+import glob
 import time
 import runpy
+import shutil
+import ctypes
 import inspect
 import builtins
 import tempfile
@@ -23,6 +27,7 @@ _MODEL_ID = "magespace/Wan2.2-I2V-A14B-Lightning-Diffusers"
 _WAN_I2V = None
 _CURRENT_SHIFT = None
 _WEIGHTS_READY = False
+_VID_ENABLED = True
 _DL_LOCK = threading.Lock()
 
 _NEG_PROMPT = (
@@ -42,8 +47,113 @@ _QUALITY_PRESETS = {
 
 def _gpu_decorator(fn):
     if HAS_SPACES:
-        return spaces.GPU(duration=150)(fn)
+        return spaces.GPU(duration=180)(fn)
     return fn
+
+
+def _hf_model_cache_dir() -> str:
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+        base = HF_HUB_CACHE
+    except Exception:
+        base = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+    return os.path.join(base, "models--" + _MODEL_ID.replace("/", "--"))
+
+
+def _dir_size_mb(path: str) -> float:
+    if not os.path.isdir(path):
+        return 0.0
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            fp = os.path.join(root, name)
+            try:
+                if not os.path.islink(fp):
+                    total += os.path.getsize(fp)
+            except OSError:
+                pass
+    return total / (1024 * 1024)
+
+
+def _trim_memory():
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+                if hasattr(torch_mod.cuda, "ipc_collect"):
+                    torch_mod.cuda.ipc_collect()
+        except Exception:
+            pass
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _cleanup_vid_tmp() -> int:
+    tmp_dir = tempfile.gettempdir()
+    removed = 0
+    for pat in ("ruka_chunk_*.mp4", "ruka_last_*.png", "ruka_vid_*.mp4", "ruka_i2v_*.jpg", "ruka_t2v_*.jpg", "ruka_list_*.txt"):
+        for fp in glob.glob(os.path.join(tmp_dir, pat)):
+            try:
+                os.remove(fp)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def set_video_enabled(enabled: bool) -> bool:
+    global _VID_ENABLED
+    _VID_ENABLED = bool(enabled)
+    builtins.RUKA_VID_ENABLED = _VID_ENABLED
+    return _VID_ENABLED
+
+
+def unload_video_local(clear_disk: bool = False) -> dict:
+    """Pauses /vid, frees pipeline references, temp files, GC/glibc heap, and optional HF disk cache."""
+    global _WAN_I2V, _CURRENT_SHIFT, _WEIGHTS_READY
+    set_video_enabled(False)
+
+    had_pipe = _WAN_I2V is not None
+    _WAN_I2V = None
+    _CURRENT_SHIFT = None
+
+    tmp_removed = _cleanup_vid_tmp()
+    freed_disk_mb = 0.0
+    if clear_disk:
+        cdir = _hf_model_cache_dir()
+        if os.path.isdir(cdir):
+            freed_disk_mb = _dir_size_mb(cdir)
+            try:
+                shutil.rmtree(cdir, ignore_errors=True)
+            except Exception:
+                pass
+        _WEIGHTS_READY = False
+
+    _trim_memory()
+    return {
+        "enabled": _VID_ENABLED,
+        "unloaded_pipe": had_pipe,
+        "tmp_removed": tmp_removed,
+        "freed_disk_gb": round(freed_disk_mb / 1024, 2),
+        "cache_disk_gb": round(_dir_size_mb(_hf_model_cache_dir()) / 1024, 2),
+        "torch_loaded": "torch" in sys.modules,
+        "diffusers_loaded": "diffusers" in sys.modules,
+    }
+
+
+def video_status_local() -> dict:
+    return {
+        "enabled": bool(_VID_ENABLED and getattr(builtins, "RUKA_VID_ENABLED", True)),
+        "pipe_loaded": _WAN_I2V is not None,
+        "weights_ready": _WEIGHTS_READY,
+        "cache_disk_gb": round(_dir_size_mb(_hf_model_cache_dir()) / 1024, 2),
+        "torch_loaded": "torch" in sys.modules,
+        "diffusers_loaded": "diffusers" in sys.modules,
+    }
 
 
 def _ensure_weights_cached():
@@ -107,11 +217,12 @@ def _concat_mp4s(parts: list[str]) -> str:
 
 
 @_gpu_decorator
-def _run_i2v_gpu(image_path: str, prompt: str, quality: str = "480p", duration: int = 5) -> str:
+def _run_5s_i2v_gpu(image_path: str, prompt: str, quality: str = "480p", save_last_png: bool = False) -> str:
+    """Renders ONE 5s chunk in its own ZeroGPU timer so 10s/15s never abort."""
     global _WAN_I2V, _CURRENT_SHIFT
-    temp_imgs: list[str] = []
-    mp4_parts: list[str] = []
     try:
+        if not _VID_ENABLED or not getattr(builtins, "RUKA_VID_ENABLED", True):
+            return "ERR:Paused: Video engine is temporarily disabled by owner (/vidon to resume)."
         if not image_path or not os.path.exists(image_path):
             return "ERR:ValueError: Starting keyframe image is missing."
 
@@ -139,67 +250,92 @@ def _run_i2v_gpu(image_path: str, prompt: str, quality: str = "480p", duration: 
             _CURRENT_SHIFT = shift
 
         mod_val = _WAN_I2V.vae_scale_factor_spatial * _WAN_I2V.transformer.config.patch_size[1]
-        src_img = load_image(image_path).convert("RGB")
-        w, h = _fit_dims(src_img.width, src_img.height, quality, mod_val=mod_val)
+        raw_img = load_image(image_path).convert("RGB")
+        w, h = _fit_dims(raw_img.width, raw_img.height, quality, mod_val=mod_val)
+        img = ImageOps.fit(raw_img, (w, h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
         up_size = _even_scale_1080(w, h) if quality == "1080p" else None
 
-        chunks = max(1, min(3, int(duration) // 5))
         call_params = inspect.signature(_WAN_I2V.__call__).parameters
         extra_kw = {"guidance_scale_2": 1.0} if "guidance_scale_2" in call_params else {}
-        cur_img_path = image_path
 
+        print(f"[VID] MoE-I2V 5s • {w}x{h} • {steps} steps • shift={shift}", flush=True)
+        with torch.inference_mode():
+            frames = _WAN_I2V(
+                image=img,
+                prompt=prompt,
+                negative_prompt=_NEG_PROMPT,
+                height=h,
+                width=w,
+                num_frames=81,
+                num_inference_steps=steps,
+                guidance_scale=1.0,
+                **extra_kw,
+            ).frames[0]
+
+        raw_pil = []
+        for fr in frames:
+            if isinstance(fr, Image.Image):
+                raw_pil.append(fr.convert("RGB"))
+            else:
+                arr = (np.clip(fr, 0, 1) * 255).astype("uint8") if getattr(fr, "dtype", None) != np.uint8 else fr
+                raw_pil.append(Image.fromarray(arr).convert("RGB"))
+
+        last_png = ""
+        if save_last_png:
+            fd_i, last_png = tempfile.mkstemp(suffix=".png", prefix="ruka_last_")
+            os.close(fd_i)
+            raw_pil[-1].save(last_png, format="PNG")
+
+        out_pil = [im.resize(up_size, Image.Resampling.LANCZOS) for im in raw_pil] if up_size else raw_pil
+        fd_v, mp4_p = tempfile.mkstemp(suffix=".mp4", prefix="ruka_chunk_")
+        os.close(fd_v)
+        export_to_video(out_pil, mp4_p, fps=16)
+
+        _trim_memory()
+        return f"{mp4_p}|{last_png}" if save_last_png else mp4_p
+    except Exception as e:
+        traceback.print_exc()
+        return f"ERR:{type(e).__name__}: {e}"
+
+
+def generate_video_local(prompt: str, quality: str = "480p", image_path: str | None = None, duration: int = 5) -> str:
+    """Pre-caches weights on CPU and runs each 5s chunk in its own ZeroGPU call."""
+    if not _VID_ENABLED or not getattr(builtins, "RUKA_VID_ENABLED", True):
+        return "ERR:Paused: Video engine is temporarily disabled by owner (/vidon to resume)."
+    try:
+        _ensure_weights_cached()
+    except Exception as e:
+        traceback.print_exc()
+        return f"ERR:DownloadError: {e}"
+
+    chunks = max(1, min(3, int(duration) // 5))
+    mp4_parts: list[str] = []
+    temp_imgs: list[str] = []
+    cur_img_path = image_path
+
+    try:
         for idx in range(chunks):
-            print(f"[VID] MoE-I2V Chunk {idx + 1}/{chunks} • {w}x{h} • {steps} steps • shift={shift}", flush=True)
-            raw_img = load_image(cur_img_path).convert("RGB")
-            img = ImageOps.fit(raw_img, (w, h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
-            with torch.inference_mode():
-                frames = _WAN_I2V(
-                    image=img,
-                    prompt=prompt,
-                    negative_prompt=_NEG_PROMPT,
-                    height=h,
-                    width=w,
-                    num_frames=81,
-                    num_inference_steps=steps,
-                    guidance_scale=1.0,
-                    **extra_kw,
-                ).frames[0]
+            if not _VID_ENABLED or not getattr(builtins, "RUKA_VID_ENABLED", True):
+                return "ERR:Paused: Video engine was killed by owner."
+            need_last = idx + 1 < chunks
+            print(f"[VID] Dispatching chunk {idx + 1}/{chunks} ({quality})...", flush=True)
+            res = _run_5s_i2v_gpu(cur_img_path, prompt, quality, need_last)
+            if not res or (isinstance(res, str) and res.startswith("ERR:")):
+                return res or "ERR:RuntimeError: Empty GPU result"
 
-            raw_pil = []
-            for fr in frames:
-                if isinstance(fr, Image.Image):
-                    raw_pil.append(fr.convert("RGB"))
-                else:
-                    arr = (np.clip(fr, 0, 1) * 255).astype("uint8") if getattr(fr, "dtype", None) != np.uint8 else fr
-                    raw_pil.append(Image.fromarray(arr).convert("RGB"))
-
-            if idx + 1 < chunks:
-                fd_i, last_png = tempfile.mkstemp(suffix=".png", prefix="ruka_last_")
-                os.close(fd_i)
-                raw_pil[-1].save(last_png, format="PNG")
-                temp_imgs.append(last_png)
-                cur_img_path = last_png
-
-            out_pil = [im.resize(up_size, Image.Resampling.LANCZOS) for im in raw_pil] if up_size else raw_pil
-            fd_v, mp4_p = tempfile.mkstemp(suffix=".mp4", prefix="ruka_chunk_")
-            os.close(fd_v)
-            export_to_video(out_pil, mp4_p, fps=16)
-            mp4_parts.append(mp4_p)
-
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if need_last and "|" in res:
+                mp4_p, last_png = res.split("|", 1)
+                mp4_parts.append(mp4_p)
+                if last_png:
+                    temp_imgs.append(last_png)
+                    cur_img_path = last_png
+            else:
+                mp4_parts.append(res)
 
         if len(mp4_parts) == 1:
             return mp4_parts[0]
 
         merged = _concat_mp4s(mp4_parts)
-        for p in mp4_parts:
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
         return merged
     except Exception as e:
         traceback.print_exc()
@@ -211,18 +347,19 @@ def _run_i2v_gpu(image_path: str, prompt: str, quality: str = "480p", duration: 
                     os.remove(img_p)
                 except Exception:
                     pass
+        if len(mp4_parts) > 1:
+            for p in mp4_parts:
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
 
 
-def generate_video_local(prompt: str, quality: str = "480p", image_path: str | None = None, duration: int = 5) -> str:
-    """Thin CPU pre-cache wrapper before calling the Gradio-registered ZeroGPU function."""
-    try:
-        _ensure_weights_cached()
-    except Exception as e:
-        traceback.print_exc()
-        return f"ERR:DownloadError: {e}"
-    return _run_i2v_gpu(image_path, prompt, quality, duration)
-
-
+builtins.RUKA_VID_ENABLED = _VID_ENABLED
+builtins.RUKA_SET_VIDEO_ENABLED = set_video_enabled
+builtins.RUKA_UNLOAD_VIDEO = unload_video_local
+builtins.RUKA_VIDEO_STATUS = video_status_local
 builtins.RUKA_GENERATE_VIDEO = generate_video_local
 
 
@@ -246,9 +383,8 @@ with gr.Blocks(title="Ruka Sarashina") as demo:
         with gr.Column():
             p_in = gr.Textbox(label="Motion Prompt", placeholder="Smooth dynamic anime fight motion, camera tracking...")
             q_in = gr.Dropdown(["360p", "480p", "720p", "1080p"], value="480p", label="Quality")
-            d_in = gr.Dropdown([5, 10, 15], value=5, label="Duration (sec)")
-            btn = gr.Button("🎬 Generate")
+            btn = gr.Button("🎬 Generate 5s")
         v_out = gr.Video(label="Generated Clip")
-    btn.click(fn=_run_i2v_gpu, inputs=[im_in, p_in, q_in, d_in], outputs=v_out)
+    btn.click(fn=_run_5s_i2v_gpu, inputs=[im_in, p_in, q_in], outputs=v_out)
 
 demo.launch(server_name="0.0.0.0", server_port=7860, ssr_mode=False)
